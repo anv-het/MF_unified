@@ -1,0 +1,10 @@
+# --- IGNORE ---
+*.log
+*.db
+*/__pycache__/
+*.pyc
+
+# Ignore data and output folders anywhere
+**/data/
+**/output/
+**/logs/

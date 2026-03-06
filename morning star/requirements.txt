@@ -1,0 +1,11 @@
+# Core dependencies
+requests>=2.31.0
+python-dotenv>=1.0.0
+
+# Selenium (for fund list scraping)
+selenium>=4.15.0
+
+# Database drivers (install only what you need)
+# psycopg2-binary>=2.9.9    # Uncomment for PostgreSQL
+# mysql-connector-python>=8.2.0  # Uncomment for MySQL
+pymongo>=4.6.0  # For MongoDB

@@ -1,0 +1,505 @@
+"""
+╔══════════════════════════════════════════════════════════════╗
+║            MF Unified Scraper — Entry Point                 ║
+║   Combines Dhan + Morningstar with automatic fallback       ║
+╚══════════════════════════════════════════════════════════════╝
+
+Modes:
+    python main.py                                  # Scrape using PRIMARY_SOURCE from .env
+    python main.py --source dhan                    # Force Dhan as source
+    python main.py --source morningstar             # Force Morningstar as source
+    python main.py --source dhan --start 0 --end 50 # Dhan smart pagination
+    python main.py --source morningstar --limit 10  # Morningstar first 10 funds
+    python main.py --search "HDFC"                  # Search via Dhan and scrape
+    python main.py --isin INF767K01GW5              # One fund by ISIN (Dhan)
+    python main.py --list-only                      # Fetch list only, no detail scrape
+    python main.py --dry-run                        # Show config without API calls
+    python main.py --scrape                         # Run Morningstar Selenium scraper
+"""
+
+import argparse
+import sys
+import time
+from datetime import datetime
+
+from config.settings import (
+    PRIMARY_SOURCE, FALLBACK_ENABLED, FALLBACK_THRESHOLD,
+    START_INDEX, END_INDEX, SAVE_JSON, SAVE_MONGO,
+    DHAN_PAGE_SIZE, DATA_DIR, print_config_summary,
+)
+from utils.logger import get_logger
+from utils.helpers import save_json, load_json
+
+logger = get_logger("main")
+
+
+# ─────────────────────────────────────────────────────────────
+# CLI
+# ─────────────────────────────────────────────────────────────
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="MF Unified Scraper — Dhan + Morningstar with Fallback",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  %(prog)s                                        Scrape all (primary source from .env)
+  %(prog)s --source dhan --start 0 --end 50       Dhan smart pagination
+  %(prog)s --source morningstar --limit 10         Morningstar first 10
+  %(prog)s --search "HDFC"                         Search by name (Dhan)
+  %(prog)s --isin INF767K01GW5                     Single fund by ISIN
+  %(prog)s --scrape                                Selenium scraper (Morningstar)
+  %(prog)s --list-only                             Fetch fund list only
+  %(prog)s --dry-run                               Show config, no API calls
+        """,
+    )
+
+    # ── Source ──
+    parser.add_argument("--source", type=str, choices=["dhan", "morningstar"],
+                        default=None,
+                        help="Override PRIMARY_SOURCE from .env")
+
+    # ── Dhan modes ──
+    dhan = parser.add_argument_group("Dhan-specific options")
+    dhan.add_argument("--search", type=str, metavar="QUERY",
+                      help="Search funds by name (Dhan)")
+    dhan.add_argument("--isin", type=str,
+                      help="Fetch one fund by ISIN code (Dhan)")
+    dhan.add_argument("--subcategory", type=str, metavar="CAT",
+                      help="Filter by subcategory (Dhan)")
+    dhan.add_argument("--nfo", action="store_true",
+                      help="Fetch NFO details (Dhan)")
+    dhan.add_argument("--peer", type=str, metavar="CAT",
+                      help="Peer comparison for subcategory (Dhan)")
+    dhan.add_argument("--filter-key", type=str,
+                      help="Generic API filter key (Dhan)")
+    dhan.add_argument("--filter-value", type=str,
+                      help="Generic API filter value (Dhan)")
+
+    # ── Morningstar modes ──
+    ms = parser.add_argument_group("Morningstar-specific options")
+    ms.add_argument("--scrape", action="store_true",
+                    help="Run Selenium scraper for Morningstar fund list")
+    ms.add_argument("--fund", type=str, default="",
+                    help="Process single fund by secId (Morningstar)")
+    ms.add_argument("--filter-year", type=str, default="2026",
+                    help="Only process funds with NAV date in this year (Morningstar)")
+    ms.add_argument("--start-from", type=int, default=1,
+                    help="Resume scraping from fund house # (with --scrape)")
+    ms.add_argument("--resume", action="store_true",
+                    help="Skip funds already saved as JSON")
+
+    # ── Common ──
+    parser.add_argument("--start", type=int, default=None,
+                        help="Start fund index")
+    parser.add_argument("--end", type=int, default=None,
+                        help="End fund index")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="Limit number of funds (0=all)")
+    parser.add_argument("--list-only", action="store_true",
+                        help="Fetch list only — skip detail scraping")
+    parser.add_argument("--use-cache", action="store_true",
+                        help="Use cached fund_identifiers.json")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Show config, no API calls")
+    parser.add_argument("--no-db", action="store_true",
+                        help="Skip MongoDB even if SAVE_MONGO=true")
+    parser.add_argument("--no-fallback", action="store_true",
+                        help="Disable automatic fallback for this run")
+
+    return parser.parse_args()
+
+
+# ─────────────────────────────────────────────────────────────
+# Banner / Summary
+# ─────────────────────────────────────────────────────────────
+
+def _banner(source: str, mode_label: str, start_idx=None, end_idx=None):
+    logger.info("=" * 60)
+    logger.info("  MF Unified Scraper — Starting")
+    logger.info(f"  Timestamp       : {datetime.now().isoformat()}")
+    logger.info(f"  Primary Source  : {source.upper()}")
+    logger.info(f"  Mode            : {mode_label}")
+    logger.info(f"  Fallback        : {'ON' if FALLBACK_ENABLED else 'OFF'} (threshold: {FALLBACK_THRESHOLD}%)")
+    logger.info(f"  SAVE_JSON       : {SAVE_JSON}")
+    logger.info(f"  SAVE_MONGO      : {SAVE_MONGO}")
+    if start_idx is not None and end_idx is not None:
+        logger.info(f"  RANGE           : [{start_idx} : {end_idx}]")
+    logger.info("=" * 60)
+
+
+def _summary(stats, elapsed, source):
+    logger.info("=" * 60)
+    logger.info("  SCRAPING COMPLETE")
+    logger.info(f"  Source Used      : {source.upper()}")
+    if stats:
+        logger.info(f"  Total processed  : {stats['total']}")
+        logger.info(f"  Successful       : {stats['success']}")
+        logger.info(f"  Failed           : {stats['failed']}")
+        logger.info(f"  Fallback used    : {stats.get('fallback_used', 0)}")
+    logger.info(f"  Elapsed time     : {elapsed:.1f}s ({elapsed / 60:.1f}m)")
+    logger.info("=" * 60)
+    if stats and SAVE_JSON:
+        save_json(
+            {"run_timestamp": datetime.now().isoformat(),
+             "source": source,
+             "elapsed_seconds": round(elapsed, 2), **stats},
+            DATA_DIR / "last_run_summary.json",
+        )
+
+
+# ─────────────────────────────────────────────────────────────
+# Session factories
+# ─────────────────────────────────────────────────────────────
+
+def _create_dhan_session():
+    from api.dhan.session_manager import create_dhan_session
+    logger.info("Creating Dhan browser-like session...")
+    return create_dhan_session(warm_up=True)
+
+
+def _create_ms_session():
+    from api.morningstar.session_manager import create_ms_session
+    logger.info("Creating Morningstar authenticated session...")
+    return create_ms_session()
+
+
+# ─────────────────────────────────────────────────────────────
+# Dhan mode handlers
+# ─────────────────────────────────────────────────────────────
+
+def _run_dhan_nfo(session):
+    from api.dhan.fund_list_api import fetch_nfo_list
+    data = fetch_nfo_list(session)
+    if not data:
+        logger.warning("No NFO data received.")
+        return
+    save_json(data, DATA_DIR / "nfo_details.json")
+    logger.info(f"Saved {len(data)} NFO records → data/nfo_details.json")
+
+
+def _run_dhan_peer(session, subcategory):
+    from api.dhan.fund_list_api import fetch_peer_comparison
+    data = fetch_peer_comparison(session, subcategory)
+    if not data:
+        logger.warning(f"No peer data for: {subcategory}")
+        return
+    slug = subcategory.replace(" ", "_").replace("/", "_")
+    out = DATA_DIR / f"peer_{slug}.json"
+    save_json(data, out)
+    logger.info(f"Saved {len(data)} peer funds → {out.name}")
+
+
+def _run_dhan_isin(session, isin_code, ms_session=None):
+    from api.dhan.fund_list_api import fetch_all_funds
+    from api.dhan.fund_detail_api import fetch_fund_details
+    from services.json_saver import save_fund_detail
+    from services.mongo_service import upsert_fund
+
+    logger.info(f"Looking up fund ISIN: {isin_code}")
+    funds = fetch_all_funds(session, DHAN_PAGE_SIZE, {"dmfm_isin_code": isin_code})
+    if not funds:
+        logger.error(f"No fund found for ISIN: {isin_code}")
+        return
+
+    fund = funds[0]
+    isin = fund.get("dmfm_isin_code", isin_code)
+    bse = fund.get("dmfm_bse_scheme_code", "")
+    cmots = fund.get("dmfm_cmots_scheme_code", "")
+    name = fund.get("dmfm_scheme_name", "") or fund.get("dmfm_custom_scheme_name", "")
+
+    logger.info(f"Found: {name}  |  BSE: {bse}  |  CMOTS: {cmots}")
+    detail = fetch_fund_details(session, isin, bse, cmots, name)
+    save_fund_detail(detail, name or isin)
+    upsert_fund(detail)
+    logger.info(f"Completed: {name}")
+
+
+def _run_dhan_search(session, query, args, ms_session=None):
+    from api.dhan.fund_list_api import search_funds, extract_fund_identifiers
+    from services.fund_processor import process_funds_dhan
+
+    funds = search_funds(session, query)
+    if not funds:
+        logger.warning(f"No funds found matching '{query}'")
+        return None
+
+    logger.info(f"Found {len(funds)} funds matching '{query}'")
+    for i, f in enumerate(funds[:10]):
+        logger.info(
+            f"  [{i:3d}] {f.get('dmfm_scheme_name', 'N/A')}"
+            f"  |  ISIN: {f.get('dmfm_isin_code', 'N/A')}"
+        )
+
+    if args.list_only:
+        slug = query.replace(" ", "_")
+        save_json(funds, DATA_DIR / f"search_{slug}.json")
+        return None
+
+    identifiers = extract_fund_identifiers(funds)
+    start_idx = args.start if args.start is not None else 0
+    end_idx = args.end if args.end is not None else len(identifiers)
+    subset = identifiers[max(0, start_idx):min(len(identifiers), end_idx)]
+    return process_funds_dhan(session, subset, ms_session, 0, len(subset))
+
+
+def _run_dhan_default(session, args, ms_session=None):
+    from api.dhan.fund_list_api import (
+        fetch_all_funds, fetch_funds_range, extract_fund_identifiers,
+    )
+    from services.json_saver import save_master_list, save_fund_identifiers
+    from services.fund_processor import process_funds_dhan
+
+    start_idx = args.start if args.start is not None else START_INDEX
+    end_idx = args.end if args.end is not None else END_INDEX
+
+    filter_dict = {}
+    if args.subcategory:
+        filter_dict = {"dmfm_subcategory_name": args.subcategory}
+    elif args.filter_key and args.filter_value:
+        filter_dict = {args.filter_key: args.filter_value}
+
+    cache_file = DATA_DIR / "fund_identifiers.json"
+
+    if args.use_cache and cache_file.exists():
+        logger.info("Loading cached fund identifiers...")
+        identifiers = load_json(cache_file)
+        logger.info(f"Loaded {len(identifiers)} identifiers from cache")
+
+        if args.subcategory:
+            identifiers = [f for f in identifiers if f.get("subcategory_name") == args.subcategory]
+            logger.info(f"Filtered cache → {len(identifiers)} funds")
+        elif args.filter_key and args.filter_value:
+            identifiers = [f for f in identifiers if f.get(args.filter_key) == args.filter_value]
+            logger.info(f"Filtered cache → {len(identifiers)} funds")
+
+        if args.list_only:
+            logger.info("--list-only : done.")
+            return None
+
+        subset = identifiers[max(0, start_idx):min(len(identifiers), end_idx)]
+        return process_funds_dhan(session, subset, ms_session, 0, len(subset))
+
+    has_custom_range = args.start is not None or args.end is not None
+    if has_custom_range and not args.list_only:
+        logger.info(f"Smart pagination: fetching ONLY pages for [{start_idx}:{end_idx}]")
+        funds = fetch_funds_range(session, start_idx, end_idx, DHAN_PAGE_SIZE, filter_dict)
+        if not funds:
+            logger.error("No funds fetched in that range.")
+            return None
+        identifiers = extract_fund_identifiers(funds)
+        return process_funds_dhan(session, identifiers, ms_session, 0, len(identifiers))
+
+    logger.info("Fetching ALL mutual funds (full pagination)...")
+    all_funds = fetch_all_funds(session, DHAN_PAGE_SIZE, filter_dict)
+    if not all_funds:
+        logger.error("No funds fetched.")
+        return None
+
+    save_master_list(all_funds)
+    identifiers = extract_fund_identifiers(all_funds)
+    save_fund_identifiers(identifiers)
+
+    if args.list_only:
+        logger.info("--list-only : done.")
+        return None
+
+    if args.limit > 0:
+        identifiers = identifiers[:args.limit]
+
+    subset = identifiers[max(0, start_idx):min(len(identifiers), end_idx)]
+    return process_funds_dhan(session, subset, ms_session, 0, len(subset))
+
+
+# ─────────────────────────────────────────────────────────────
+# Morningstar mode handlers
+# ─────────────────────────────────────────────────────────────
+
+def _run_morningstar(session, args, dhan_session=None):
+    from api.morningstar.fund_scraper import load_funds_from_csv, scrape_funds_selenium, filter_funds_by_year
+    from api.morningstar.caller import fetch_fund_data, get_completed_fund_codes
+    from services.json_saver import save_fund_detail
+    from services.mongo_service import upsert_fund
+    from services.fund_processor import process_funds_morningstar
+
+    # Step 1: Get fund list
+    if args.scrape:
+        logger.info("Running Selenium scraper...")
+        funds = scrape_funds_selenium(save_csv=True, start_from=args.start_from)
+    else:
+        funds = load_funds_from_csv()
+
+    if not funds:
+        logger.error("No funds loaded. Run with --scrape to fetch fresh data.")
+        return None
+
+    logger.info(f"Total funds available: {len(funds)}")
+
+    # Filter single fund
+    if args.fund:
+        fund_id = args.fund.upper()
+        funds = [f for f in funds if f["fund_code"].upper() == fund_id]
+        if not funds:
+            logger.error(f"Fund {fund_id} not found")
+            return None
+        logger.info(f"Filtered to single fund: {funds[0]['fund_name']}")
+
+    # Apply limit
+    if args.limit > 0:
+        funds = funds[:args.limit]
+        logger.info(f"Limited to {len(funds)} funds")
+
+    # Filter by year
+    if args.filter_year and args.filter_year.lower() != "all":
+        funds = filter_funds_by_year(funds, args.filter_year)
+
+    # Dry run
+    if args.dry_run:
+        logger.info(f"Would process {len(funds)} funds")
+        for i, fund in enumerate(funds[:10], 1):
+            logger.info(f"  {i}. {fund['fund_name']} ({fund['fund_code']})")
+        if len(funds) > 10:
+            logger.info(f"  ... and {len(funds) - 10} more")
+        return None
+
+    # Apply start/end range
+    start_idx = args.start if args.start is not None else 0
+    end_idx = args.end if args.end is not None else len(funds)
+
+    # Resume support
+    completed_codes = set()
+    if args.resume:
+        completed_codes = get_completed_fund_codes()
+        if completed_codes:
+            logger.info(f"RESUME: Found {len(completed_codes)} already-completed — will skip")
+            funds = [f for f in funds if f.get("fund_code", "") not in completed_codes]
+            logger.info(f"Remaining funds to process: {len(funds)}")
+
+    if args.list_only:
+        logger.info("--list-only : done.")
+        return None
+
+    return process_funds_morningstar(
+        ms_session=session,
+        funds=funds,
+        dhan_session=dhan_session,
+        start=start_idx,
+        end=end_idx,
+    )
+
+
+# ─────────────────────────────────────────────────────────────
+# Entry point
+# ─────────────────────────────────────────────────────────────
+
+def main():
+    args = parse_args()
+    t_start = time.time()
+
+    source = args.source or PRIMARY_SOURCE
+
+    # Disable fallback if requested
+    if args.no_fallback:
+        import config.settings as cfg
+        cfg.FALLBACK_ENABLED = False
+
+    # Determine mode label
+    if args.nfo:
+        mode_label = "NFO Details (Dhan)"
+    elif args.peer:
+        mode_label = f"Peer Comparison → {args.peer} (Dhan)"
+    elif args.isin:
+        mode_label = f"Single ISIN → {args.isin} (Dhan)"
+    elif args.search:
+        mode_label = f"Search → '{args.search}' (Dhan)"
+    elif args.scrape:
+        mode_label = "Selenium Scraper (Morningstar)"
+    elif args.fund:
+        mode_label = f"Single Fund → {args.fund} (Morningstar)"
+    elif args.list_only:
+        mode_label = f"List Only ({source})"
+    elif args.dry_run:
+        mode_label = f"Dry Run ({source})"
+    else:
+        mode_label = f"Full Scrape ({source})"
+
+    start_idx = args.start if args.start is not None else START_INDEX
+    end_idx = args.end if args.end is not None else END_INDEX
+
+    _banner(source, mode_label, start_idx, end_idx)
+    print_config_summary()
+
+    # Dry run — just show config
+    if args.dry_run and source == "dhan":
+        logger.info("Dry run complete.")
+        return
+
+    dhan_session = None
+    ms_session = None
+
+    try:
+        stats = None
+
+        # ── Dhan-specific modes ──
+        if args.nfo:
+            dhan_session = _create_dhan_session()
+            _run_dhan_nfo(dhan_session)
+
+        elif args.peer:
+            dhan_session = _create_dhan_session()
+            _run_dhan_peer(dhan_session, args.peer)
+
+        elif args.isin:
+            dhan_session = _create_dhan_session()
+            if FALLBACK_ENABLED and not args.no_fallback:
+                try:
+                    ms_session = _create_ms_session()
+                except Exception:
+                    logger.warning("Could not create Morningstar session for fallback")
+            _run_dhan_isin(dhan_session, args.isin, ms_session)
+
+        elif args.search:
+            dhan_session = _create_dhan_session()
+            if FALLBACK_ENABLED and not args.no_fallback:
+                try:
+                    ms_session = _create_ms_session()
+                except Exception:
+                    logger.warning("Could not create Morningstar session for fallback")
+            stats = _run_dhan_search(dhan_session, args.search, args, ms_session)
+
+        # ── Source-based modes ──
+        elif source == "dhan":
+            dhan_session = _create_dhan_session()
+            if FALLBACK_ENABLED and not args.no_fallback:
+                try:
+                    ms_session = _create_ms_session()
+                except Exception:
+                    logger.warning("Could not create Morningstar session for fallback")
+            stats = _run_dhan_default(dhan_session, args, ms_session)
+
+        elif source == "morningstar":
+            ms_session = _create_ms_session()
+            if FALLBACK_ENABLED and not args.no_fallback:
+                try:
+                    dhan_session = _create_dhan_session()
+                except Exception:
+                    logger.warning("Could not create Dhan session for fallback")
+            stats = _run_morningstar(ms_session, args, dhan_session)
+
+        _summary(stats, time.time() - t_start, source)
+
+    except KeyboardInterrupt:
+        logger.warning("Interrupted by user (Ctrl+C)")
+    except Exception as exc:
+        logger.exception(f"Unhandled error: {exc}")
+        sys.exit(1)
+    finally:
+        if dhan_session:
+            dhan_session.close()
+        from services.mongo_service import close as close_mongo
+        close_mongo()
+        logger.info("Cleanup done. Goodbye!")
+
+
+if __name__ == "__main__":
+    main()
