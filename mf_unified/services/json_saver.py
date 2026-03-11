@@ -4,7 +4,7 @@ JSON Saver — saves fund data to structured JSON files under data/.
 
 from pathlib import Path
 from typing import Dict, Any, List, Optional
-from config.settings import DATA_DIR, FUNDS_DIR, SAVE_JSON
+from config.settings import DATA_DIR, FUNDS_DIR, MERGED_FUNDS_DIR, SAVE_JSON
 from utils.helpers import sanitize_filename, save_json
 from utils.logger import get_logger
 
@@ -47,4 +47,20 @@ def save_fund_detail(fund_data: Dict[str, Any], scheme_name: str) -> Optional[Pa
     filepath = FUNDS_DIR / f"{safe_name}.json"
     save_json(fund_data, filepath)
     logger.info(f"Fund detail saved → {filepath}")
+    return filepath
+
+
+def save_merged_fund(fund_data: Dict[str, Any], fund_name: str) -> Optional[Path]:
+    """Save a merged unified fund document to data/merged/<NAME>.json."""
+    if not SAVE_JSON:
+        logger.debug(f"JSON saving disabled — skipping merged {fund_name}")
+        return None
+
+    safe_name = sanitize_filename(fund_name) if fund_name else "unknown_fund"
+    if len(safe_name) > 120:
+        safe_name = safe_name[:120]
+
+    filepath = MERGED_FUNDS_DIR / f"{safe_name}.json"
+    save_json(fund_data, filepath)
+    logger.info(f"Merged fund saved → {filepath}")
     return filepath

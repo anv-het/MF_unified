@@ -4,6 +4,7 @@ mimics a real Chrome browser to avoid API blocking.
 """
 
 import requests
+from typing import Optional
 from config.settings import BASE_URL
 from utils.logger import get_logger
 
@@ -62,7 +63,7 @@ class SessionManager:
             logger.warning(f"Warm-up request failed (non-fatal): {exc}")
 
     # ──────────────────────────────────────────────
-    def post(self, url: str, payload: dict, retries: int = MAX_RETRIES) -> dict | None:
+    def post(self, url: str, payload: dict, retries: int = MAX_RETRIES) -> Optional[dict]:
         """
         POST JSON to *url* with automatic retry.
         Returns parsed JSON dict on success, None on failure.

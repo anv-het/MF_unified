@@ -37,17 +37,31 @@ def fetch_all_funds(
     session: DhanSessionManager,
     page_size: int = DHAN_PAGE_SIZE,
     filter_payload: Dict[str, Any] = None,
+    max_funds: int = 0,
 ) -> List[Dict[str, Any]]:
     """
-    Paginate through SearchScript to collect ALL mutual fund records.
+    Paginate through SearchScript to collect mutual fund records.
     Optionally apply a filter to the search payload.
-    Returns a list of fund dicts.
+    
+    Args:
+        session: DhanSessionManager instance
+        page_size: Records per page
+        filter_payload: Optional filter dict
+        max_funds: Maximum number of funds to fetch (0 = fetch all)
+    
+    Returns:
+        List of fund dicts (up to max_funds if specified)
     """
     all_funds: List[Dict[str, Any]] = []
     page = 0
     filter_dict = filter_payload if filter_payload is not None else {}
 
     while True:
+        # Stop if we've reached the max_funds limit
+        if max_funds > 0 and len(all_funds) >= max_funds:
+            logger.info(f"Reached max_funds limit: {max_funds}. Stopping pagination.")
+            break
+
         payload = _build_search_payload(page, page_size, filter_dict)
         logger.info(f"Fetching fund list — page {page}  (collected so far: {len(all_funds)})")
 
@@ -61,6 +75,11 @@ def fetch_all_funds(
         if not data:
             logger.info(f"No more data on page {page}. Pagination complete.")
             break
+
+        # If max_funds is set, only add funds up to the limit
+        if max_funds > 0:
+            remaining = max_funds - len(all_funds)
+            data = data[:remaining]
 
         all_funds.extend(data)
         logger.info(f"Page {page}: received {len(data)} records")

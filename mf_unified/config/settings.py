@@ -147,12 +147,15 @@ MONGO_COLLECTION: str = os.getenv("MONGO_COLLECTION", "unified_funds")
 OUTPUT_DIR: str = os.getenv("OUTPUT_DIR", "data")
 DATA_DIR: Path = PROJECT_ROOT / OUTPUT_DIR
 FUNDS_DIR: Path = DATA_DIR / "funds"
+MERGED_FUNDS_DIR: Path = DATA_DIR / "merged"
 LOGS_DIR: Path = PROJECT_ROOT / "logs"
 LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
+MONGO_MERGED_COLLECTION: str = os.getenv("MONGO_MERGED_COLLECTION", "unified_merged_funds")
 
 # Ensure dirs exist
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 FUNDS_DIR.mkdir(parents=True, exist_ok=True)
+MERGED_FUNDS_DIR.mkdir(parents=True, exist_ok=True)
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 

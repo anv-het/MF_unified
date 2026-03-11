@@ -4,7 +4,7 @@ Only active when SAVE_MONGO=true in .env.
 """
 
 from typing import Dict, Any, List, Optional
-from config.settings import SAVE_MONGO, MONGO_URI, MONGO_DB, MONGO_COLLECTION
+from config.settings import SAVE_MONGO, MONGO_URI, MONGO_DB, MONGO_COLLECTION, MONGO_MERGED_COLLECTION
 from utils.logger import get_logger
 
 logger = get_logger("mongo_service")
@@ -91,11 +91,72 @@ def bulk_upsert_funds(funds: List[Dict[str, Any]]) -> int:
     return success
 
 
+# ─── Merged collection ─────────────────────────────────────
+_merged_collection = None
+
+
+def _get_merged_collection():
+    """Lazy-connect and return the merged-funds collection."""
+    global _client, _merged_collection
+
+    if _merged_collection is not None:
+        return _merged_collection
+
+    if not SAVE_MONGO:
+        return None
+
+    try:
+        if _client is None:
+            from pymongo import MongoClient
+            _client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+            _client.admin.command("ping")
+
+        db = _client[MONGO_DB]
+        _merged_collection = db[MONGO_MERGED_COLLECTION]
+        logger.info(f"MongoDB merged collection → {MONGO_DB}.{MONGO_MERGED_COLLECTION}")
+        return _merged_collection
+    except Exception as exc:
+        logger.error(f"MongoDB merged-collection connect failed: {exc}")
+        return None
+
+
+def upsert_merged_fund(fund_data: Dict[str, Any]) -> bool:
+    """
+    Upsert a merged unified fund document.
+    Uses ISIN as the primary key (_id).
+    """
+    if not SAVE_MONGO:
+        return False
+
+    col = _get_merged_collection()
+    if col is None:
+        return False
+
+    isin = (
+        fund_data.get("fund_identifier", {}).get("isin")
+        or fund_data.get("fund_identifier", {}).get("isin_growth")
+        or fund_data.get("fund_identifier", {}).get("isin_dividend")
+    )
+    if not isin:
+        logger.warning("Cannot upsert merged fund — no ISIN found")
+        return False
+
+    try:
+        doc = {**fund_data, "_id": isin}
+        col.replace_one({"_id": isin}, doc, upsert=True)
+        logger.debug(f"MongoDB merged upsert OK: {isin}")
+        return True
+    except Exception as exc:
+        logger.error(f"MongoDB merged upsert failed for {isin}: {exc}")
+        return False
+
+
 def close():
     """Close MongoDB connection."""
-    global _client, _collection
+    global _client, _collection, _merged_collection
     if _client:
         _client.close()
         _client = None
         _collection = None
+        _merged_collection = None
         logger.info("MongoDB connection closed")

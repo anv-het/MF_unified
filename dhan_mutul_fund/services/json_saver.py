@@ -3,7 +3,7 @@ JSON Saver — saves fund data to structured JSON files under data/.
 """
 
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from config.settings import DATA_DIR, SAVE_JSON
 from utils.helpers import sanitize_filename, save_json
 from utils.logger import get_logger
@@ -11,7 +11,7 @@ from utils.logger import get_logger
 logger = get_logger("json_saver")
 
 
-def save_master_list(funds: List[Dict[str, Any]]) -> Path | None:
+def save_master_list(funds: List[Dict[str, Any]]) -> Optional[Path]:
     """Save the full list of all mutual funds to all_mutual_funds.json."""
     if not SAVE_JSON:
         logger.info("JSON saving disabled — skipping master list save")
@@ -23,7 +23,7 @@ def save_master_list(funds: List[Dict[str, Any]]) -> Path | None:
     return filepath
 
 
-def save_fund_identifiers(identifiers: List[Dict[str, str]]) -> Path | None:
+def save_fund_identifiers(identifiers: List[Dict[str, str]]) -> Optional[Path]:
     """Save extracted fund identifiers to fund_identifiers.json."""
     if not SAVE_JSON:
         return None
@@ -34,7 +34,7 @@ def save_fund_identifiers(identifiers: List[Dict[str, str]]) -> Path | None:
     return filepath
 
 
-def save_fund_detail(fund_data: Dict[str, Any], scheme_name: str) -> Path | None:
+def save_fund_detail(fund_data: Dict[str, Any], scheme_name: str) -> Optional[Path]:
     """
     Save a single fund's detailed data to data/<fund_name>.json.
     """

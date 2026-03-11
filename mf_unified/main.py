@@ -2,6 +2,7 @@
 ╔══════════════════════════════════════════════════════════════╗
 ║            MF Unified Scraper — Entry Point                 ║
 ║   Combines Dhan + Morningstar with automatic fallback       ║
+║   NEW: --merged mode for unified merged pipeline            ║
 ╚══════════════════════════════════════════════════════════════╝
 
 Modes:
@@ -12,6 +13,12 @@ Modes:
     python main.py --source morningstar --limit 10  # Morningstar first 10 funds
     python main.py --search "HDFC"                  # Search via Dhan and scrape
     python main.py --isin INF767K01GW5              # One fund by ISIN (Dhan)
+
+    # ── Merged Mode (NEW) ──
+    python main.py --merged                         # Merged pipeline: all Dhan + Morningstar
+    python main.py --merged --start 0 --end 50      # Merged: first 50 Dhan funds + Morningstar match
+    python main.py --merged-isin INF767K01GW5       # Merged: single fund from both sources
+
     python main.py --list-only                      # Fetch list only, no detail scrape
     python main.py --dry-run                        # Show config without API calls
     python main.py --scrape                         # Run Morningstar Selenium scraper
@@ -48,11 +55,25 @@ Examples:
   %(prog)s --source morningstar --limit 10         Morningstar first 10
   %(prog)s --search "HDFC"                         Search by name (Dhan)
   %(prog)s --isin INF767K01GW5                     Single fund by ISIN
+  %(prog)s --merged                                Merged pipeline (all sources)
+  %(prog)s --merged --start 0 --end 50             Merged first 50 Dhan + Morningstar match
+  %(prog)s --merged-isin INF767K01GW5              Single fund merged from both sources
   %(prog)s --scrape                                Selenium scraper (Morningstar)
   %(prog)s --list-only                             Fetch fund list only
   %(prog)s --dry-run                               Show config, no API calls
         """,
     )
+
+    # ── Merged pipeline (NEW) ──
+    merged = parser.add_argument_group("Merged pipeline options")
+    merged.add_argument("--merged", action="store_true",
+                        help="Run merged pipeline: both Dhan + Morningstar → unified format")
+    merged.add_argument("--merged-isin", type=str, metavar="ISIN",
+                        help="Merge a single fund by ISIN from both sources")
+    merged.add_argument("--skip-ms-only", action="store_true",
+                        help="In merged mode, skip Morningstar-only funds (process Dhan + matched only)")
+    merged.add_argument("--refresh-lists", action="store_true",
+                        help="Force re-fetch fund lists from API/CSV instead of using cached JSON")
 
     # ── Source ──
     parser.add_argument("--source", type=str, choices=["dhan", "morningstar"],
@@ -290,8 +311,15 @@ def _run_dhan_default(session, args, ms_session=None):
         identifiers = extract_fund_identifiers(funds)
         return process_funds_dhan(session, identifiers, ms_session, 0, len(identifiers))
 
-    logger.info("Fetching ALL mutual funds (full pagination)...")
-    all_funds = fetch_all_funds(session, DHAN_PAGE_SIZE, filter_dict)
+    # Calculate max_funds based on END_INDEX (stop pagination early)
+    max_funds_to_fetch = end_idx if end_idx < 9999 else 0  # 0 = fetch all
+    
+    if max_funds_to_fetch > 0:
+        logger.info(f"Fetching up to {max_funds_to_fetch} funds (smart pagination)...")
+    else:
+        logger.info("Fetching ALL mutual funds (full pagination)...")
+    
+    all_funds = fetch_all_funds(session, DHAN_PAGE_SIZE, filter_dict, max_funds_to_fetch)
     if not all_funds:
         logger.error("No funds fetched.")
         return None
@@ -322,12 +350,17 @@ def _run_morningstar(session, args, dhan_session=None):
     from services.mongo_service import upsert_fund
     from services.fund_processor import process_funds_morningstar
 
+    # Calculate max_funds based on END_INDEX for Morningstar
+    max_funds_to_load = END_INDEX if END_INDEX < 9999 else 0  # 0 = load all
+
     # Step 1: Get fund list
     if args.scrape:
         logger.info("Running Selenium scraper...")
         funds = scrape_funds_selenium(save_csv=True, start_from=args.start_from)
     else:
-        funds = load_funds_from_csv()
+        if max_funds_to_load > 0:
+            logger.info(f"Loading up to {max_funds_to_load} funds from CSV...")
+        funds = load_funds_from_csv(max_funds=max_funds_to_load)
 
     if not funds:
         logger.error("No funds loaded. Run with --scrape to fetch fresh data.")
@@ -389,6 +422,55 @@ def _run_morningstar(session, args, dhan_session=None):
 
 
 # ─────────────────────────────────────────────────────────────
+# Merged mode handlers (NEW)
+# ─────────────────────────────────────────────────────────────
+
+def _run_merged_single(dhan_session, ms_session, isin_code):
+    """Scrape a single fund from both sources, merge, and save."""
+    from services.fund_processor import process_merged_single_fund
+    return process_merged_single_fund(dhan_session, ms_session, isin_code)
+
+
+def _run_merged_all(dhan_session, ms_session, args):
+    """Run full merged pipeline with optional start/end range."""
+    from services.fund_processor import process_merged_all_funds
+
+    start_idx = args.start if args.start is not None else START_INDEX
+    end_idx = args.end if args.end is not None else None  # None = all funds
+
+    return process_merged_all_funds(
+        dhan_session=dhan_session,
+        ms_session=ms_session,
+        start=start_idx,
+        end=end_idx,
+        skip_ms_only=args.skip_ms_only,
+        refresh_lists=getattr(args, 'refresh_lists', False),
+    )
+
+
+def _merged_summary(stats, elapsed):
+    """Print summary for merged pipeline runs."""
+    logger.info("=" * 60)
+    logger.info("  MERGED SCRAPING COMPLETE")
+    if stats and isinstance(stats, dict):
+        ok = stats.get("merged_both", 0) + stats.get("dhan_only", 0) + stats.get("ms_only", 0)
+        logger.info(f"  Dhan + MS merged : {stats.get('merged_both', 0)}")
+        logger.info(f"  Dhan only        : {stats.get('dhan_only', 0)}")
+        logger.info(f"  MS only          : {stats.get('ms_only', 0)}")
+        logger.info(f"  Total success    : {ok}")
+        logger.info(f"  Failed           : {stats.get('failed', 0)}")
+    logger.info(f"  Elapsed time     : {elapsed:.1f}s ({elapsed / 60:.1f}m)")
+    logger.info("=" * 60)
+    if stats and SAVE_JSON:
+        save_json(
+            {"run_timestamp": datetime.now().isoformat(),
+             "mode": "merged",
+             "elapsed_seconds": round(elapsed, 2), **stats},
+            DATA_DIR / "last_merged_run_summary.json",
+        )
+
+
+# ─────────────────────────────────────────────────────────────
 # Entry point
 # ─────────────────────────────────────────────────────────────
 
@@ -404,7 +486,11 @@ def main():
         cfg.FALLBACK_ENABLED = False
 
     # Determine mode label
-    if args.nfo:
+    if args.merged_isin:
+        mode_label = f"Merged Single ISIN → {args.merged_isin}"
+    elif args.merged:
+        mode_label = "Merged Pipeline (Dhan + Morningstar → Unified)"
+    elif args.nfo:
         mode_label = "NFO Details (Dhan)"
     elif args.peer:
         mode_label = f"Peer Comparison → {args.peer} (Dhan)"
@@ -440,8 +526,27 @@ def main():
     try:
         stats = None
 
+        # ── Merged pipeline modes (NEW) ──
+        if args.merged_isin:
+            dhan_session = _create_dhan_session()
+            try:
+                ms_session = _create_ms_session()
+            except Exception:
+                logger.warning("Could not create Morningstar session — merging with Dhan only")
+            result = _run_merged_single(dhan_session, ms_session, args.merged_isin)
+            _merged_summary({"merged_both": 1 if result else 0}, time.time() - t_start)
+
+        elif args.merged:
+            dhan_session = _create_dhan_session()
+            try:
+                ms_session = _create_ms_session()
+            except Exception:
+                logger.warning("Could not create Morningstar session — processing Dhan only")
+            stats = _run_merged_all(dhan_session, ms_session, args)
+            _merged_summary(stats, time.time() - t_start)
+
         # ── Dhan-specific modes ──
-        if args.nfo:
+        elif args.nfo:
             dhan_session = _create_dhan_session()
             _run_dhan_nfo(dhan_session)
 
@@ -486,7 +591,9 @@ def main():
                     logger.warning("Could not create Dhan session for fallback")
             stats = _run_morningstar(ms_session, args, dhan_session)
 
-        _summary(stats, time.time() - t_start, source)
+        # Print summary for non-merged modes
+        if not args.merged and not args.merged_isin:
+            _summary(stats, time.time() - t_start, source)
 
     except KeyboardInterrupt:
         logger.warning("Interrupted by user (Ctrl+C)")

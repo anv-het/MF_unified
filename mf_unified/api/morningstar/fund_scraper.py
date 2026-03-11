@@ -58,8 +58,17 @@ _OVERLAY_CSS = ".blockUI.blockOverlay"
 # CSV Fund Loader
 # ---------------------------------------------------------------------------
 
-def load_funds_from_csv(csv_path: Optional[Path] = None) -> List[Dict[str, str]]:
-    """Load fund list from CSV (previously scraped)."""
+def load_funds_from_csv(csv_path: Optional[Path] = None, max_funds: int = 0) -> List[Dict[str, str]]:
+    """
+    Load fund list from CSV (previously scraped).
+    
+    Args:
+        csv_path: Path to CSV file (uses MS_FUND_CSV_FULL_PATH if None)
+        max_funds: Maximum number of funds to load (0 = load all)
+    
+    Returns:
+        List of fund dicts (up to max_funds if specified)
+    """
     if csv_path is None:
         csv_path = config.MS_FUND_CSV_FULL_PATH
 
@@ -72,6 +81,10 @@ def load_funds_from_csv(csv_path: Optional[Path] = None) -> List[Dict[str, str]]
     with open(csv_path, "r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
+            # Stop if we've reached the max_funds limit
+            if max_funds > 0 and len(funds) >= max_funds:
+                break
+                
             funds.append({
                 "fund_name": row.get("Fund Name", ""),
                 "fund_code": row.get("Fund Code", ""),
