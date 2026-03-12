@@ -128,6 +128,11 @@ Examples:
     parser.add_argument("--no-fallback", action="store_true",
                         help="Disable automatic fallback for this run")
 
+    # ── SQL Server push ──
+    sql_grp = parser.add_argument_group("SQL Server options")
+    sql_grp.add_argument("--push-sql", action="store_true",
+                         help="Push all merged JSONs from data/merged/ into SQL Server v2 tables")
+
     return parser.parse_args()
 
 
@@ -471,6 +476,33 @@ def _merged_summary(stats, elapsed):
 
 
 # ─────────────────────────────────────────────────────────────
+# SQL Server push mode
+# ─────────────────────────────────────────────────────────────
+
+def _run_push_sql():
+    """Push all merged JSONs from data/merged/ to SQL Server v2 tables."""
+    from services.mssql_service import push_all_merged_funds, ensure_tables
+    logger.info("=" * 60)
+    logger.info("  SQL Server Push — data/merged/ → MUTUAL_FUND_NEW")
+    logger.info("=" * 60)
+    ensure_tables()
+    stats = push_all_merged_funds()
+    logger.info("=" * 60)
+    logger.info("  SQL PUSH COMPLETE")
+    if stats:
+        logger.info(f"  Total files      : {stats.get('total', 0)}")
+        logger.info(f"  Success          : {stats.get('success', 0)}")
+        logger.info(f"  Failed           : {stats.get('failed', 0)}")
+        logger.info(f"  Rows → basic     : {stats.get('basic', 0)}")
+        logger.info(f"  Rows → risk      : {stats.get('risk', 0)}")
+        logger.info(f"  Rows → sector    : {stats.get('sector', 0)}")
+        logger.info(f"  Rows → security  : {stats.get('security', 0)}")
+        logger.info(f"  Rows → analytics : {stats.get('analytics', 0)}")
+    logger.info("=" * 60)
+    return stats
+
+
+# ─────────────────────────────────────────────────────────────
 # Entry point
 # ─────────────────────────────────────────────────────────────
 
@@ -525,6 +557,12 @@ def main():
 
     try:
         stats = None
+
+        # ── SQL Server push mode ──
+        if getattr(args, 'push_sql', False):
+            _run_push_sql()
+            logger.info("SQL push completed in %.1fs", time.time() - t_start)
+            return
 
         # ── Merged pipeline modes (NEW) ──
         if args.merged_isin:
@@ -605,6 +643,11 @@ def main():
             dhan_session.close()
         from services.mongo_service import close as close_mongo
         close_mongo()
+        try:
+            from services.mssql_service import close as close_mssql
+            close_mssql()
+        except Exception:
+            pass
         logger.info("Cleanup done. Goodbye!")
 
 

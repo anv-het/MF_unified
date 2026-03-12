@@ -354,10 +354,10 @@ def _load_ms_fund_list(refresh: bool = False) -> List[Dict[str, str]]:
                 csv_funds = load_funds_from_csv(csv_path)
                 logger.info(f"Morningstar CSV: {len(csv_funds)} funds loaded (from {csv_path or 'configured path'})")
                 _ms_fund_cache, new_count = sync_ms_fund_list(csv_funds)
-            logger.info(
-                f"MS persistent list: {len(_ms_fund_cache)} total, "
-                f"{new_count} newly appended"
-            )
+                logger.info(
+                    f"MS persistent list: {len(_ms_fund_cache)} total, "
+                    f"{new_count} newly appended"
+                )
 
         # Build name → fund index for fuzzy matching
         for f in _ms_fund_cache:
