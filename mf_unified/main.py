@@ -70,8 +70,12 @@ Examples:
                         help="Run merged pipeline: both Dhan + Morningstar → unified format")
     merged.add_argument("--merged-isin", type=str, metavar="ISIN",
                         help="Merge a single fund by ISIN from both sources")
+    merged.add_argument("--ms-only", action="store_true",
+                        help="Process only MS-only funds (skip Dhan), skip already-merged funds")
     merged.add_argument("--skip-ms-only", action="store_true",
                         help="In merged mode, skip Morningstar-only funds (process Dhan + matched only)")
+    merged.add_argument("--push-sql-live", action="store_true",
+                        help="Push each merged fund to SQL Server in real-time during pipeline run")
     merged.add_argument("--refresh-lists", action="store_true",
                         help="Force re-fetch fund lists from API/CSV instead of using cached JSON")
 
@@ -430,10 +434,10 @@ def _run_morningstar(session, args, dhan_session=None):
 # Merged mode handlers (NEW)
 # ─────────────────────────────────────────────────────────────
 
-def _run_merged_single(dhan_session, ms_session, isin_code):
+def _run_merged_single(dhan_session, ms_session, isin_code, push_sql: bool = False):
     """Scrape a single fund from both sources, merge, and save."""
     from services.fund_processor import process_merged_single_fund
-    return process_merged_single_fund(dhan_session, ms_session, isin_code)
+    return process_merged_single_fund(dhan_session, ms_session, isin_code, push_sql=push_sql)
 
 
 def _run_merged_all(dhan_session, ms_session, args):
@@ -449,6 +453,23 @@ def _run_merged_all(dhan_session, ms_session, args):
         start=start_idx,
         end=end_idx,
         skip_ms_only=args.skip_ms_only,
+        refresh_lists=getattr(args, 'refresh_lists', False),
+        push_sql=getattr(args, 'push_sql_live', False),
+    )
+
+
+def _run_ms_only(ms_session, args):
+    """Run MS-only pipeline (skip Dhan, process unmerged MS funds)."""
+    from services.fund_processor import process_ms_only_funds
+
+    start_idx = args.start if args.start is not None else 0
+    end_idx = args.end if args.end is not None else None
+
+    return process_ms_only_funds(
+        ms_session=ms_session,
+        start=start_idx,
+        end=end_idx,
+        push_sql=getattr(args, 'push_sql_live', False),
         refresh_lists=getattr(args, 'refresh_lists', False),
     )
 
@@ -522,6 +543,8 @@ def main():
         mode_label = f"Merged Single ISIN → {args.merged_isin}"
     elif args.merged:
         mode_label = "Merged Pipeline (Dhan + Morningstar → Unified)"
+    elif getattr(args, 'ms_only', False):
+        mode_label = "MS-Only Pipeline (Morningstar → Unified, skip already-merged)"
     elif args.nfo:
         mode_label = "NFO Details (Dhan)"
     elif args.peer:
@@ -571,7 +594,8 @@ def main():
                 ms_session = _create_ms_session()
             except Exception:
                 logger.warning("Could not create Morningstar session — merging with Dhan only")
-            result = _run_merged_single(dhan_session, ms_session, args.merged_isin)
+            result = _run_merged_single(dhan_session, ms_session, args.merged_isin,
+                                        push_sql=getattr(args, 'push_sql_live', False))
             _merged_summary({"merged_both": 1 if result else 0}, time.time() - t_start)
 
         elif args.merged:
@@ -581,6 +605,15 @@ def main():
             except Exception:
                 logger.warning("Could not create Morningstar session — processing Dhan only")
             stats = _run_merged_all(dhan_session, ms_session, args)
+            _merged_summary(stats, time.time() - t_start)
+
+        elif getattr(args, 'ms_only', False):
+            try:
+                ms_session = _create_ms_session()
+            except Exception as exc:
+                logger.error(f"Could not create Morningstar session: {exc}")
+                sys.exit(1)
+            stats = _run_ms_only(ms_session, args)
             _merged_summary(stats, time.time() - t_start)
 
         # ── Dhan-specific modes ──

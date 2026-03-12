@@ -548,6 +548,7 @@ def process_merged_single_fund(
     dhan_session,
     ms_session,
     isin_code: str,
+    push_sql: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     Scrape a SINGLE fund from both Dhan and Morningstar by ISIN,
@@ -618,6 +619,14 @@ def process_merged_single_fund(
     save_merged_fund(merged, fund_name)
     upsert_merged_fund(merged)
 
+    if push_sql:
+        try:
+            from services.mssql_service import push_fund_to_sql
+            sql_result = push_fund_to_sql(merged)
+            logger.info(f"    SQL push: {sql_result}")
+        except Exception as exc:
+            logger.warning(f"    SQL push failed: {exc}")
+
     score = merged.get("metadata", {}).get("data_quality", {}).get("completeness_score", 0)
     sources = merged.get("metadata", {}).get("data_sources", {})
     primary = sources.get("primary", "?")
@@ -635,6 +644,7 @@ def process_merged_all_funds(
     end: int = None,
     skip_ms_only: bool = False,
     refresh_lists: bool = False,
+    push_sql: bool = False,
 ) -> Dict[str, Any]:
     """
     Full merged pipeline:
@@ -765,6 +775,14 @@ def process_merged_all_funds(
             save_merged_fund(merged, fund_key)
             upsert_merged_fund(merged)
 
+            if push_sql:
+                try:
+                    from services.mssql_service import push_fund_to_sql
+                    sql_result = push_fund_to_sql(merged)
+                    logger.info(f"    SQL: {sql_result}")
+                except Exception as exc:
+                    logger.warning(f"    SQL push failed: {exc}")
+
             score = merged.get("metadata", {}).get(
                 "data_quality", {}
             ).get("completeness_score", 0)
@@ -806,6 +824,14 @@ def process_merged_all_funds(
                     save_merged_fund(merged, fund_name or fund_code)
                     upsert_merged_fund(merged)
 
+                    if push_sql:
+                        try:
+                            from services.mssql_service import push_fund_to_sql
+                            sql_result = push_fund_to_sql(merged)
+                            logger.info(f"    SQL: {sql_result}")
+                        except Exception as exc:
+                            logger.warning(f"    SQL push failed: {exc}")
+
                     stats["ms_only"] += 1
                     score = merged.get("metadata", {}).get(
                         "data_quality", {}
@@ -838,6 +864,123 @@ def process_merged_all_funds(
     logger.info(f"  MS only          : {stats['ms_only']}")
     logger.info(f"  Total success    : {ok}")
     logger.info(f"  Failed           : {stats['failed']}")
+    logger.info("═" * 60)
+
+    return stats
+
+
+def process_ms_only_funds(
+    ms_session,
+    start: int = 0,
+    end: int = None,
+    push_sql: bool = False,
+    refresh_lists: bool = False,
+) -> Dict[str, Any]:
+    """
+    Process ONLY the Morningstar-only funds (skip Dhan entirely).
+    Useful for processing the ~12,000 MS funds not in Dhan.
+    Skips funds whose sec_id/ISIN already exists in data/merged/.
+
+    Returns a summary stats dict.
+    """
+    import json as _json
+    from pathlib import Path as _Path
+
+    logger.info("═" * 60)
+    logger.info("  MS-ONLY PIPELINE — Starting")
+    logger.info("═" * 60)
+
+    stats = {"total": 0, "success": 0, "skipped": 0, "failed": 0, "failed_funds": []}
+
+    # Load MS fund list
+    ms_funds = _load_ms_fund_list(refresh=refresh_lists)
+    if not ms_funds:
+        logger.error("No Morningstar funds loaded.")
+        return stats
+    logger.info(f"Loaded {len(ms_funds)} Morningstar funds")
+
+    # Collect already-merged ISINs / sec_ids to skip
+    merged_dir = _Path("data") / "merged"
+    already_done: set = set()
+    if merged_dir.exists():
+        for jf in merged_dir.glob("*.json"):
+            try:
+                with open(jf, encoding="utf-8") as fh:
+                    d = _json.load(fh)
+                isin = d.get("_id") or d.get("fund_identifier", {}).get("isin", "")
+                sec_id = d.get("fund_identifier", {}).get("sec_id", "")
+                if isin:
+                    already_done.add(isin)
+                if sec_id:
+                    already_done.add(sec_id)
+            except Exception:
+                pass
+    logger.info(f"Already merged: {len(already_done)} funds (will skip)")
+
+    # Filter to only unprocessed funds
+    remaining = [
+        f for f in ms_funds
+        if f.get("fund_code", "") not in already_done
+        and f.get("isin", "") not in already_done
+    ]
+    logger.info(f"Remaining to process: {len(remaining)} funds")
+
+    # Apply start/end slice
+    end_idx = end if end is not None else len(remaining)
+    subset = remaining[max(0, start):min(end_idx, len(remaining))]
+    stats["total"] = len(subset)
+    logger.info(f"Processing [{start}:{end_idx}] → {len(subset)} funds")
+
+    if push_sql:
+        try:
+            from services.mssql_service import ensure_tables
+            ensure_tables()
+        except Exception as exc:
+            logger.warning(f"SQL table setup failed: {exc}")
+
+    for idx, ms_fund in enumerate(subset):
+        fund_code = ms_fund.get("fund_code", "")
+        fund_name = ms_fund.get("fund_name", "")
+        logger.info(f"  [{idx + 1}/{len(subset)}] {fund_name}")
+
+        try:
+            ms_raw = _process_fund_morningstar(ms_session, ms_fund)
+            if ms_raw:
+                m_uni = _transformer.transform_morningstar(ms_raw)
+                merged = _merger.merge(None, m_uni)
+
+                save_merged_fund(merged, fund_name or fund_code)
+                upsert_merged_fund(merged)
+
+                if push_sql:
+                    try:
+                        from services.mssql_service import push_fund_to_sql
+                        sql_result = push_fund_to_sql(merged)
+                        logger.info(f"    SQL: {sql_result}")
+                    except Exception as exc:
+                        logger.warning(f"    SQL push failed: {exc}")
+
+                stats["success"] += 1
+                score = merged.get("metadata", {}).get("data_quality", {}).get("completeness_score", 0)
+                logger.info(f"    ✓ {score:.1f}% complete")
+            else:
+                stats["skipped"] += 1
+                logger.warning(f"    ✗ No data returned")
+
+        except Exception as exc:
+            stats["failed"] += 1
+            stats["failed_funds"].append({"index": idx, "name": fund_name, "reason": str(exc)})
+            logger.error(f"    ✗ {fund_name} — {exc}")
+
+        if idx < len(subset) - 1:
+            random_delay()
+
+    logger.info("═" * 60)
+    logger.info("  MS-ONLY PIPELINE — Complete")
+    logger.info(f"  Total     : {stats['total']}")
+    logger.info(f"  Success   : {stats['success']}")
+    logger.info(f"  Skipped   : {stats['skipped']} (already merged)")
+    logger.info(f"  Failed    : {stats['failed']}")
     logger.info("═" * 60)
 
     return stats
