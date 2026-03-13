@@ -291,8 +291,22 @@ def process_funds_morningstar(
                                 stats["fallback_used"] += 1
                                 logger.info("Using Dhan data (better completeness)")
 
-            save_fund_detail(detail, fund_name or fund_code)
-            upsert_fund(detail)
+            # Persist Morningstar-only runs in the same unified format
+            # used by merged mode.
+            if detail.get("source") == "dhan":
+                d_uni = _transformer.transform_dhan(detail)
+                merged = _merger.merge(d_uni, None)
+            else:
+                m_uni = _transformer.transform_morningstar(detail)
+                merged = _merger.merge(None, m_uni)
+
+            fund_key = (
+                merged.get("fund_basic_info", {}).get("fund_name")
+                or fund_name
+                or fund_code
+            )
+            save_merged_fund(merged, fund_key)
+            upsert_merged_fund(merged)
 
             stats["success"] += 1
             logger.info(f"Completed: {fund_name}")
@@ -562,6 +576,13 @@ def process_merged_single_fund(
     logger.info(f"  MERGED SINGLE FUND — ISIN: {isin_code}")
     logger.info(f"{'═' * 60}")
 
+    if push_sql:
+        try:
+            from services.mssql_service import ensure_tables
+            ensure_tables()
+        except Exception as exc:
+            logger.warning(f"  SQL table setup failed: {exc}")
+
     dhan_raw = None
     ms_raw = None
 
@@ -664,6 +685,13 @@ def process_merged_all_funds(
     logger.info("═" * 60)
     logger.info("  MERGED PIPELINE — Starting")
     logger.info("═" * 60)
+
+    if push_sql:
+        try:
+            from services.mssql_service import ensure_tables
+            ensure_tables()
+        except Exception as exc:
+            logger.warning(f"SQL table setup failed: {exc}")
 
     stats = {
         "total_dhan": 0,

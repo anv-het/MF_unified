@@ -1,12 +1,11 @@
 """
-╔══════════════════════════════════════════════════════════════╗
-║            MF Unified Scraper — Entry Point                 ║
-║   Combines Dhan + Morningstar with automatic fallback       ║
-║   NEW: --merged mode for unified merged pipeline            ║
-╚══════════════════════════════════════════════════════════════╝
+MF Unified Scraper - Entry Point
+Combines Dhan + Morningstar with automatic fallback
+NEW: --merged mode for unified merged pipeline
+NEW: --push-mongo for MongoDB parallel upsert
 
 Modes:
-    python main.py                                  # Scrape using PRIMARY_SOURCE from .env
+    python main.py                                  # Default: merged pipeline (Dhan + matched MS + remaining MS-only)
     python main.py --source dhan                    # Force Dhan as source
     python main.py --source morningstar             # Force Morningstar as source
     python main.py --source dhan --start 0 --end 50 # Dhan smart pagination
@@ -14,7 +13,7 @@ Modes:
     python main.py --search "HDFC"                  # Search via Dhan and scrape
     python main.py --isin INF767K01GW5              # One fund by ISIN (Dhan)
 
-    # ── Merged Mode (NEW) ──
+    # Merged Mode (NEW)
     python main.py --merged                         # Merged pipeline: all Dhan + Morningstar
     python main.py --merged --start 0 --end 50      # Merged: first 50 Dhan funds + Morningstar match
     python main.py --merged-isin INF767K01GW5       # Merged: single fund from both sources
@@ -22,6 +21,11 @@ Modes:
     python main.py --list-only                      # Fetch list only, no detail scrape
     python main.py --dry-run                        # Show config without API calls
     python main.py --scrape                         # Run Morningstar Selenium scraper
+
+    # MongoDB / SQL Push (NEW)
+    python main.py --push-mongo                     # Push all merged JSONs to MongoDB in parallel
+    python main.py --push-mongo --mongo-workers 8   # Push with 8 parallel workers
+    python main.py --push-sql                       # Push all merged JSONs to SQL Server
 """
 
 import argparse
@@ -40,17 +44,17 @@ from utils.helpers import save_json, load_json
 logger = get_logger("main")
 
 
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 # CLI
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="MF Unified Scraper — Dhan + Morningstar with Fallback",
+        description="MF Unified Scraper - Dhan + Morningstar with Fallback",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  %(prog)s                                        Scrape all (primary source from .env)
+    %(prog)s                                        Default merged pipeline (Dhan + matched MS + remaining MS-only)
   %(prog)s --source dhan --start 0 --end 50       Dhan smart pagination
   %(prog)s --source morningstar --limit 10         Morningstar first 10
   %(prog)s --search "HDFC"                         Search by name (Dhan)
@@ -61,30 +65,35 @@ Examples:
   %(prog)s --scrape                                Selenium scraper (Morningstar)
   %(prog)s --list-only                             Fetch fund list only
   %(prog)s --dry-run                               Show config, no API calls
+  %(prog)s --push-mongo                            Push all merged JSONs to MongoDB in parallel
+  %(prog)s --push-mongo --mongo-workers 8          Push to MongoDB with 8 workers
+  %(prog)s --push-sql                              Push all merged JSONs to SQL Server
         """,
     )
 
-    # ── Merged pipeline (NEW) ──
+    # -- Merged pipeline (NEW) --
     merged = parser.add_argument_group("Merged pipeline options")
     merged.add_argument("--merged", action="store_true",
-                        help="Run merged pipeline: both Dhan + Morningstar → unified format")
+                        help="Run merged pipeline: both Dhan + Morningstar -> unified format")
     merged.add_argument("--merged-isin", type=str, metavar="ISIN",
                         help="Merge a single fund by ISIN from both sources")
     merged.add_argument("--ms-only", action="store_true",
                         help="Process only MS-only funds (skip Dhan), skip already-merged funds")
     merged.add_argument("--skip-ms-only", action="store_true",
                         help="In merged mode, skip Morningstar-only funds (process Dhan + matched only)")
-    merged.add_argument("--push-sql-live", action="store_true",
-                        help="Push each merged fund to SQL Server in real-time during pipeline run")
+    merged.add_argument("--push-sql-live", dest="push_sql_live", action="store_true", default=True,
+                        help="Push each merged fund to SQL Server in real-time during pipeline run (default: enabled)")
+    merged.add_argument("--no-push-sql-live", dest="push_sql_live", action="store_false",
+                        help="Disable live SQL push during merged pipeline run")
     merged.add_argument("--refresh-lists", action="store_true",
                         help="Force re-fetch fund lists from API/CSV instead of using cached JSON")
 
-    # ── Source ──
+    # -- Source --
     parser.add_argument("--source", type=str, choices=["dhan", "morningstar"],
                         default=None,
                         help="Override PRIMARY_SOURCE from .env")
 
-    # ── Dhan modes ──
+    # -- Dhan modes --
     dhan = parser.add_argument_group("Dhan-specific options")
     dhan.add_argument("--search", type=str, metavar="QUERY",
                       help="Search funds by name (Dhan)")
@@ -101,7 +110,7 @@ Examples:
     dhan.add_argument("--filter-value", type=str,
                       help="Generic API filter value (Dhan)")
 
-    # ── Morningstar modes ──
+    # -- Morningstar modes --
     ms = parser.add_argument_group("Morningstar-specific options")
     ms.add_argument("--scrape", action="store_true",
                     help="Run Selenium scraper for Morningstar fund list")
@@ -114,7 +123,7 @@ Examples:
     ms.add_argument("--resume", action="store_true",
                     help="Skip funds already saved as JSON")
 
-    # ── Common ──
+    # -- Common --
     parser.add_argument("--start", type=int, default=None,
                         help="Start fund index")
     parser.add_argument("--end", type=int, default=None,
@@ -122,7 +131,7 @@ Examples:
     parser.add_argument("--limit", type=int, default=0,
                         help="Limit number of funds (0=all)")
     parser.add_argument("--list-only", action="store_true",
-                        help="Fetch list only — skip detail scraping")
+                        help="Fetch list only - skip detail scraping")
     parser.add_argument("--use-cache", action="store_true",
                         help="Use cached fund_identifiers.json")
     parser.add_argument("--dry-run", action="store_true",
@@ -132,21 +141,28 @@ Examples:
     parser.add_argument("--no-fallback", action="store_true",
                         help="Disable automatic fallback for this run")
 
-    # ── SQL Server push ──
+    # -- SQL Server push --
     sql_grp = parser.add_argument_group("SQL Server options")
     sql_grp.add_argument("--push-sql", action="store_true",
                          help="Push all merged JSONs from data/merged/ into SQL Server v2 tables")
 
+    # -- MongoDB push --
+    mongo_grp = parser.add_argument_group("MongoDB options")
+    mongo_grp.add_argument("--push-mongo", action="store_true",
+                          help="Push all merged JSONs from data/merged/ to MongoDB (per-ISIN upsert in parallel)")
+    mongo_grp.add_argument("--mongo-workers", type=int, default=4,
+                          help="Number of parallel workers for MongoDB push (default: 4)")
+
     return parser.parse_args()
 
 
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 # Banner / Summary
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 
 def _banner(source: str, mode_label: str, start_idx=None, end_idx=None):
     logger.info("=" * 60)
-    logger.info("  MF Unified Scraper — Starting")
+    logger.info("  MF Unified Scraper - Starting")
     logger.info(f"  Timestamp       : {datetime.now().isoformat()}")
     logger.info(f"  Primary Source  : {source.upper()}")
     logger.info(f"  Mode            : {mode_label}")
@@ -178,9 +194,9 @@ def _summary(stats, elapsed, source):
         )
 
 
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 # Session factories
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 
 def _create_dhan_session():
     from api.dhan.session_manager import create_dhan_session
@@ -194,9 +210,9 @@ def _create_ms_session():
     return create_ms_session()
 
 
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 # Dhan mode handlers
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 
 def _run_dhan_nfo(session):
     from api.dhan.fund_list_api import fetch_nfo_list
@@ -205,7 +221,7 @@ def _run_dhan_nfo(session):
         logger.warning("No NFO data received.")
         return
     save_json(data, DATA_DIR / "nfo_details.json")
-    logger.info(f"Saved {len(data)} NFO records → data/nfo_details.json")
+    logger.info(f"Saved {len(data)} NFO records -> data/nfo_details.json")
 
 
 def _run_dhan_peer(session, subcategory):
@@ -217,7 +233,7 @@ def _run_dhan_peer(session, subcategory):
     slug = subcategory.replace(" ", "_").replace("/", "_")
     out = DATA_DIR / f"peer_{slug}.json"
     save_json(data, out)
-    logger.info(f"Saved {len(data)} peer funds → {out.name}")
+    logger.info(f"Saved {len(data)} peer funds -> {out.name}")
 
 
 def _run_dhan_isin(session, isin_code, ms_session=None):
@@ -298,10 +314,10 @@ def _run_dhan_default(session, args, ms_session=None):
 
         if args.subcategory:
             identifiers = [f for f in identifiers if f.get("subcategory_name") == args.subcategory]
-            logger.info(f"Filtered cache → {len(identifiers)} funds")
+            logger.info(f"Filtered cache -> {len(identifiers)} funds")
         elif args.filter_key and args.filter_value:
             identifiers = [f for f in identifiers if f.get(args.filter_key) == args.filter_value]
-            logger.info(f"Filtered cache → {len(identifiers)} funds")
+            logger.info(f"Filtered cache -> {len(identifiers)} funds")
 
         if args.list_only:
             logger.info("--list-only : done.")
@@ -348,15 +364,13 @@ def _run_dhan_default(session, args, ms_session=None):
     return process_funds_dhan(session, subset, ms_session, 0, len(subset))
 
 
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 # Morningstar mode handlers
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 
 def _run_morningstar(session, args, dhan_session=None):
     from api.morningstar.fund_scraper import load_funds_from_csv, scrape_funds_selenium, filter_funds_by_year
     from api.morningstar.caller import fetch_fund_data, get_completed_fund_codes
-    from services.json_saver import save_fund_detail
-    from services.mongo_service import upsert_fund
     from services.fund_processor import process_funds_morningstar
 
     # Calculate max_funds based on END_INDEX for Morningstar
@@ -413,7 +427,7 @@ def _run_morningstar(session, args, dhan_session=None):
     if args.resume:
         completed_codes = get_completed_fund_codes()
         if completed_codes:
-            logger.info(f"RESUME: Found {len(completed_codes)} already-completed — will skip")
+            logger.info(f"RESUME: Found {len(completed_codes)} already-completed - will skip")
             funds = [f for f in funds if f.get("fund_code", "") not in completed_codes]
             logger.info(f"Remaining funds to process: {len(funds)}")
 
@@ -430,9 +444,9 @@ def _run_morningstar(session, args, dhan_session=None):
     )
 
 
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 # Merged mode handlers (NEW)
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 
 def _run_merged_single(dhan_session, ms_session, isin_code, push_sql: bool = False):
     """Scrape a single fund from both sources, merge, and save."""
@@ -496,15 +510,15 @@ def _merged_summary(stats, elapsed):
         )
 
 
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 # SQL Server push mode
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 
 def _run_push_sql():
     """Push all merged JSONs from data/merged/ to SQL Server v2 tables."""
     from services.mssql_service import push_all_merged_funds, ensure_tables
     logger.info("=" * 60)
-    logger.info("  SQL Server Push — data/merged/ → MUTUAL_FUND_NEW")
+    logger.info("  SQL Server Push - data/merged/ -> MUTUAL_FUND_NEW")
     logger.info("=" * 60)
     ensure_tables()
     stats = push_all_merged_funds()
@@ -514,22 +528,66 @@ def _run_push_sql():
         logger.info(f"  Total files      : {stats.get('total', 0)}")
         logger.info(f"  Success          : {stats.get('success', 0)}")
         logger.info(f"  Failed           : {stats.get('failed', 0)}")
-        logger.info(f"  Rows → basic     : {stats.get('basic', 0)}")
-        logger.info(f"  Rows → risk      : {stats.get('risk', 0)}")
-        logger.info(f"  Rows → sector    : {stats.get('sector', 0)}")
-        logger.info(f"  Rows → security  : {stats.get('security', 0)}")
-        logger.info(f"  Rows → analytics : {stats.get('analytics', 0)}")
+        logger.info(f"  Rows -> basic     : {stats.get('basic', 0)}")
+        logger.info(f"  Rows -> risk      : {stats.get('risk', 0)}")
+        logger.info(f"  Rows -> sector    : {stats.get('sector', 0)}")
+        logger.info(f"  Rows -> security  : {stats.get('security', 0)}")
+        logger.info(f"  Rows -> analytics : {stats.get('analytics', 0)}")
     logger.info("=" * 60)
     return stats
 
 
-# ─────────────────────────────────────────────────────────────
+def _run_push_mongo(max_workers: int = 4):
+    """Push all merged JSONs from data/merged/ to MongoDB with per-ISIN upsert in parallel."""
+    from services.mongo_service import push_all_merged_to_mongo
+    logger.info("=" * 60)
+    logger.info("  MongoDB Push - data/merged/ -> WEB_SCRAPING.MF_DATA")
+    logger.info("=" * 60)
+    stats = push_all_merged_to_mongo(max_workers=max_workers)
+    logger.info("=" * 60)
+    logger.info("  MONGODB PUSH COMPLETE")
+    if stats:
+        logger.info(f"  Total files      : {stats.get('total', 0)}")
+        logger.info(f"  Success          : {stats.get('success', 0)}")
+        logger.info(f"  Failed           : {stats.get('failed', 0)}")
+        if stats.get('errors'):
+            logger.info(f"  Errors           : {len(stats.get('errors', []))}")
+            for err in stats.get('errors', [])[:5]:
+                logger.warning(f"    - {err.get('file')}: {err.get('reason')}")
+            if len(stats.get('errors', [])) > 5:
+                logger.warning(f"    ... and {len(stats.get('errors', [])) - 5} more errors")
+    logger.info("=" * 60)
+    return stats
+
+
+# -------------------------------------------------------------
 # Entry point
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 
 def main():
     args = parse_args()
     t_start = time.time()
+
+    # Default behaviour: plain `python main.py` should run unified merged pipeline.
+    has_explicit_mode = any([
+        args.merged,
+        bool(args.merged_isin),
+        bool(getattr(args, "ms_only", False)),
+        bool(args.source),
+        bool(args.nfo),
+        bool(args.peer),
+        bool(args.isin),
+        bool(args.search),
+        bool(args.scrape),
+        bool(args.fund),
+        bool(args.push_sql),
+        bool(args.push_mongo),
+        bool(args.list_only),
+        bool(args.dry_run),
+    ])
+    if not has_explicit_mode:
+        args.merged = True
+        logger.info("No mode flags supplied. Defaulting to merged pipeline (Dhan + Morningstar + remaining MS-only).")
 
     source = args.source or PRIMARY_SOURCE
 
@@ -540,23 +598,23 @@ def main():
 
     # Determine mode label
     if args.merged_isin:
-        mode_label = f"Merged Single ISIN → {args.merged_isin}"
+        mode_label = f"Merged Single ISIN -> {args.merged_isin}"
     elif args.merged:
-        mode_label = "Merged Pipeline (Dhan + Morningstar → Unified)"
+        mode_label = "Merged Pipeline (Dhan + Morningstar -> Unified)"
     elif getattr(args, 'ms_only', False):
-        mode_label = "MS-Only Pipeline (Morningstar → Unified, skip already-merged)"
+        mode_label = "MS-Only Pipeline (Morningstar -> Unified, skip already-merged)"
     elif args.nfo:
         mode_label = "NFO Details (Dhan)"
     elif args.peer:
-        mode_label = f"Peer Comparison → {args.peer} (Dhan)"
+        mode_label = f"Peer Comparison -> {args.peer} (Dhan)"
     elif args.isin:
-        mode_label = f"Single ISIN → {args.isin} (Dhan)"
+        mode_label = f"Single ISIN -> {args.isin} (Dhan)"
     elif args.search:
-        mode_label = f"Search → '{args.search}' (Dhan)"
+        mode_label = f"Search -> '{args.search}' (Dhan)"
     elif args.scrape:
         mode_label = "Selenium Scraper (Morningstar)"
     elif args.fund:
-        mode_label = f"Single Fund → {args.fund} (Morningstar)"
+        mode_label = f"Single Fund -> {args.fund} (Morningstar)"
     elif args.list_only:
         mode_label = f"List Only ({source})"
     elif args.dry_run:
@@ -570,7 +628,7 @@ def main():
     _banner(source, mode_label, start_idx, end_idx)
     print_config_summary()
 
-    # Dry run — just show config
+    # Dry run - just show config
     if args.dry_run and source == "dhan":
         logger.info("Dry run complete.")
         return
@@ -581,19 +639,26 @@ def main():
     try:
         stats = None
 
-        # ── SQL Server push mode ──
+        # -- SQL Server push mode --
         if getattr(args, 'push_sql', False):
             _run_push_sql()
             logger.info("SQL push completed in %.1fs", time.time() - t_start)
             return
 
-        # ── Merged pipeline modes (NEW) ──
+        # -- MongoDB push mode --
+        if getattr(args, 'push_mongo', False):
+            mongo_workers = getattr(args, 'mongo_workers', 4)
+            _run_push_mongo(max_workers=mongo_workers)
+            logger.info("MongoDB push completed in %.1fs", time.time() - t_start)
+            return
+
+        # -- Merged pipeline modes (NEW) --
         if args.merged_isin:
             dhan_session = _create_dhan_session()
             try:
                 ms_session = _create_ms_session()
             except Exception:
-                logger.warning("Could not create Morningstar session — merging with Dhan only")
+                logger.warning("Could not create Morningstar session - merging with Dhan only")
             result = _run_merged_single(dhan_session, ms_session, args.merged_isin,
                                         push_sql=getattr(args, 'push_sql_live', False))
             _merged_summary({"merged_both": 1 if result else 0}, time.time() - t_start)
@@ -603,7 +668,7 @@ def main():
             try:
                 ms_session = _create_ms_session()
             except Exception:
-                logger.warning("Could not create Morningstar session — processing Dhan only")
+                logger.warning("Could not create Morningstar session - processing Dhan only")
             stats = _run_merged_all(dhan_session, ms_session, args)
             _merged_summary(stats, time.time() - t_start)
 
@@ -616,7 +681,7 @@ def main():
             stats = _run_ms_only(ms_session, args)
             _merged_summary(stats, time.time() - t_start)
 
-        # ── Dhan-specific modes ──
+        # -- Dhan-specific modes --
         elif args.nfo:
             dhan_session = _create_dhan_session()
             _run_dhan_nfo(dhan_session)
@@ -643,7 +708,7 @@ def main():
                     logger.warning("Could not create Morningstar session for fallback")
             stats = _run_dhan_search(dhan_session, args.search, args, ms_session)
 
-        # ── Source-based modes ──
+        # -- Source-based modes --
         elif source == "dhan":
             dhan_session = _create_dhan_session()
             if FALLBACK_ENABLED and not args.no_fallback:

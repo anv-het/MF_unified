@@ -23,6 +23,51 @@ from utils.logger import get_logger
 
 logger = get_logger("mssql_service")
 
+# Shared AMC code mapping for tbl_scheme_basic_details_v2.amc_code
+_AMC_CODE_MAP = {
+    "360 one": "AMC17",
+    "aditya birla sun life": "AMC1",
+    "axis": "AMC2",
+    "bajaj finserv": "AMC46",
+    "bandhan": "AMC16",
+    "bank of india": "AMC5",
+    "baroda bnp paribas": "AMC45",
+    "canara robeco": "AMC6",
+    "dsp": "AMC8",
+    "edelweiss": "AMC9",
+    "franklin templeton": "AMC11",
+    "hdfc": "AMC12",
+    "helios": "AMC47",
+    "hsbc": "AMC13",
+    "icici prudential": "AMC14",
+    "groww": "AMC18",
+    "invesco": "AMC19",
+    "iti": "AMC41",
+    "jm financial": "AMC20",
+    "kotak mahindra": "AMC21",
+    "lic": "AMC23",
+    "mahindra manulife": "AMC24",
+    "mirae asset": "AMC25",
+    "motilal oswal": "AMC26",
+    "navi": "AMC10",
+    "nippon india": "AMC31",
+    "nj": "AMC44",
+    "pgim india": "AMC7",
+    "ppfas": "AMC27",
+    "quantum": "AMC30",
+    "quant": "AMC29",
+    "samco": "AMC43",
+    "sbi": "AMC33",
+    "shriram": "AMC34",
+    "sundaram": "AMC35",
+    "tata": "AMC36",
+    "taurus": "AMC37",
+    "trust": "AMC42",
+    "union": "AMC38",
+    "uti": "AMC39",
+    "whiteoak capital": "AMC40",
+}
+
 # ──────────────────────────────────────────────────────────
 # Connection
 # ──────────────────────────────────────────────────────────
@@ -52,7 +97,7 @@ def get_connection() -> pyodbc.Connection:
         timeout=15,
     )
     _conn.autocommit = False
-    logger.info("MSSQL connected → %s", _str_env("MSSQL_DB", "MUTUAL_FUND_NEW"))
+    logger.info("MSSQL connected -> %s", _str_env("MSSQL_DB", "MUTUAL_FUND_NEW"))
     return _conn
 
 
@@ -137,6 +182,20 @@ _DDL_STATEMENTS: List[str] = [
         createdAt         DATETIMEOFFSET NOT NULL DEFAULT SYSDATETIMEOFFSET(),
         updatedAt         DATETIMEOFFSET NOT NULL DEFAULT SYSDATETIMEOFFSET()
     );
+    """,
+
+    # Keep backward compatibility with previously created table where
+    # scheme_code might be NOT NULL; we want missing scheme codes as NULL.
+    """
+    IF EXISTS (
+        SELECT 1
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_NAME = 'tbl_scheme_level_risk_v2'
+          AND COLUMN_NAME = 'scheme_code'
+          AND IS_NULLABLE = 'NO'
+    )
+    ALTER TABLE tbl_scheme_level_risk_v2
+    ALTER COLUMN scheme_code NVARCHAR(510) NULL;
     """,
 
     # ── 3. tbl_scheme_sector_holding_v2 ──
@@ -247,6 +306,37 @@ def _safe_str(val, max_len: int = 1000) -> Optional[str]:
     return s[:max_len] if max_len > 0 else s
 
 
+def _normalize_amc_name(name: Optional[str]) -> str:
+    import re
+
+    if not name:
+        return ""
+    s = str(name).strip().lower()
+    for ch in ("&", ".", ",", "-", "(", ")", "/", "_"):
+        s = s.replace(ch, " ")
+    s = s.replace("mutual fund", " ")
+    s = s.replace("asset management company", " ")
+    s = re.sub(r"\bamc\b", " ", s)
+    s = " ".join(s.split())
+    return s
+
+
+def _resolve_amc_code(amc_name: Optional[str]) -> Optional[str]:
+    norm = _normalize_amc_name(amc_name)
+    if not norm:
+        return None
+    if norm in _AMC_CODE_MAP:
+        return _AMC_CODE_MAP[norm]
+
+    # Fuzzy fallback for minor naming variants like prefixes/suffixes.
+    for base_name, code in _AMC_CODE_MAP.items():
+        if norm.startswith(base_name) or base_name.startswith(norm):
+            return code
+        if f" {base_name} " in f" {norm} ":
+            return code
+    return None
+
+
 # ──────────────────────────────────────────────────────────
 # Data extraction from merged JSON → row dicts
 # ──────────────────────────────────────────────────────────
@@ -265,11 +355,13 @@ def _extract_basic_details(fund: dict) -> dict:
     other = fm.get("other_metrics", {})
 
     isin = fi.get("isin") or fund.get("_id", "")
+    amc_name = amc.get("name") or bi.get("fund_house")
+    amc_code = _resolve_amc_code(amc_name)
 
     return {
         "isin_map":                     _safe_str(isin, 100),
-        "amc_code":                     None,  # not available
-        "amc_name":                     _safe_str(amc.get("name") or bi.get("fund_house")),
+        "amc_code":                     _safe_str(amc_code),
+        "amc_name":                     _safe_str(amc_name),
         "scheme_name":                  _safe_str(bi.get("fund_name")),
         "scheme_name_unique":           _safe_str(bi.get("fund_name_short")),
         "scheme_code":                  _safe_int(fi.get("cmots_scheme_code")),
@@ -306,7 +398,7 @@ def _extract_risk_rows(fund: dict) -> List[dict]:
     """Extract risk metric rows (1Y/3Y/5Y/10Y) for tbl_scheme_level_risk_v2."""
     fi = fund.get("fund_identifier", {})
     isin = fi.get("isin") or fund.get("_id", "")
-    scheme_code = _safe_str(fi.get("cmots_scheme_code"), 510) or ""
+    scheme_code = _safe_str(fi.get("cmots_scheme_code"), 510)
     rm = fund.get("risk_metrics", {})
     frv = rm.get("fundRiskVolatility", {})
     end_date = frv.get("endDate") or _now_offset()
@@ -406,20 +498,88 @@ def _extract_sector_rows(fund: dict) -> List[dict]:
     scheme_code = _safe_str(fi.get("cmots_scheme_code"), 510) or ""
     sa = fund.get("sector_allocation", [])
 
+    def _to_yyyy_mm(raw: Any) -> str:
+        s = _safe_str(raw, 510) or ""
+        return s[:7] if len(s) >= 7 else s
+
+    # Try to resolve total assets in rupees for deriving sector market value.
+    other = fund.get("fund_metrics", {}).get("other_metrics", {})
+    total_assets = _safe_float(other.get("total_assets"))
+    if not total_assets:
+        aum_crores = _safe_float(other.get("aum_crores"))
+        total_assets = aum_crores * 1e7 if aum_crores else None
+
+    # MS-only unified docs may store sector allocation as dict (equity/fixed_income).
+    if isinstance(sa, dict):
+        eq_node = sa.get("equity", {}) if isinstance(sa.get("equity"), dict) else {}
+        # Support both structures:
+        # 1) {equity: {fund: {...}}}
+        # 2) {equity: {fundPortfolio: {...}}}  (current Morningstar transform)
+        eq_fund = {}
+        if isinstance(eq_node.get("fund"), dict):
+            eq_fund = eq_node.get("fund", {})
+        elif isinstance(eq_node.get("fundPortfolio"), dict):
+            eq_fund = eq_node.get("fundPortfolio", {})
+
+        fi_node = sa.get("fixed_income", {}) if isinstance(sa.get("fixed_income"), dict) else {}
+        fi_fund = {}
+        if isinstance(fi_node.get("fund"), dict):
+            fi_fund = fi_node.get("fund", {})
+        elif isinstance(fi_node.get("fundPortfolio"), dict):
+            fi_fund = fi_node.get("fundPortfolio", {})
+
+        # Derive sector as_on_date from all known merged Morningstar paths.
+        ym_date = (
+            _to_yyyy_mm(sa.get("portfolio_date"))
+            or _to_yyyy_mm(sa.get("portfolioDate"))
+            or _to_yyyy_mm(eq_node.get("portfolioDate"))
+            or _to_yyyy_mm(eq_fund.get("portfolioDate"))
+            or _to_yyyy_mm(fi_node.get("portfolioDate"))
+            or _to_yyyy_mm(fi_fund.get("portfolioDate"))
+            or _to_yyyy_mm(fund.get("portfolio", {}).get("portfolio_date"))
+            or _to_yyyy_mm(fund.get("asset_allocation", {}).get("portfolio_date"))
+            or _to_yyyy_mm(fund.get("asset_allocation", {}).get("portfolioDate"))
+        )
+        rows = []
+        if isinstance(eq_fund, dict):
+            for sector_name, weight in eq_fund.items():
+                if sector_name in ("portfolioDate",):
+                    continue
+                sector = _safe_str(sector_name, 510)
+                if not sector or sector == "NA":
+                    continue
+                rows.append({
+                    "isin_map": _safe_str(isin, 100),
+                    "scheme_code": scheme_code,
+                    "as_on_date": ym_date,
+                    "sector": sector,
+                    "holding_perc": _safe_float(weight),
+                    "market_value": (
+                        (_safe_float(weight) / 100.0) * total_assets
+                        if _safe_float(weight) is not None and total_assets is not None
+                        else None
+                    ),
+                })
+        return rows
+
     rows = []
     for item in sa:
         sector = _safe_str(item.get("pmd_sector"), 510)
         if not sector or sector == "NA":
             continue
-        raw_date = _safe_str(item.get("pmd_portfolio_date"), 510) or ""
-        ym_date = raw_date[:7] if len(raw_date) >= 7 else raw_date  # YYYY-MM
+        ym_date = _to_yyyy_mm(item.get("pmd_portfolio_date"))
+        mv = _safe_float(item.get("pmd_marketvalue"))
+        hp = _safe_float(item.get("pmd_weighting"))
+        if mv is None and hp is not None and total_assets is not None:
+            mv = (hp / 100.0) * total_assets
+
         rows.append({
             "isin_map":     _safe_str(isin, 100),
             "scheme_code":  scheme_code,
             "as_on_date":   ym_date,
             "sector":       sector,
-            "holding_perc": _safe_float(item.get("pmd_weighting")),
-            "market_value": _safe_float(item.get("pmd_marketvalue")),
+            "holding_perc": hp,
+            "market_value": mv,
         })
     return rows
 
@@ -467,15 +627,15 @@ def _extract_security_rows(fund: dict) -> List[dict]:
             "as_on_date":         ym_date,
             "security":           _safe_str(h.get("securityName"), 510),
             "quantity":           qty,
-            "coupon":             None,  # bond-only field
-            "agency":             None,  # bond-only field
+            "coupon":             _safe_float(h.get("coupon")),
+            "agency":             _safe_str(h.get("agency"), 510),
             "holding_perc":       weighting,
             "mkt_cap_category":   cap_label,   # e.g. "Large Cap"
             "mkt_cap_percentage": cap_pct,     # e.g. 34.23
-            "rating":             None,         # bond-only field
+            "rating":             _safe_str(h.get("rating"), 510),
             "sector":             _safe_str(h.get("sector"), 510),
-            "equiv_rating":       None,         # bond-only field
-            "isin_security":      _safe_str(h.get("isin"), 510),
+            "equiv_rating":       _safe_str(h.get("equivRating"), 510),
+            "isin_security":      _safe_str(h.get("isin") or h.get("isin_security"), 510),
         })
     return rows
 
@@ -509,13 +669,26 @@ def _extract_analytics_row(fund: dict) -> Optional[dict]:
     aa = fund.get("asset_allocation", {})
     gl = aa.get("global", {})
 
+    # Morningstar unified docs commonly carry globalAllocationMap.
+    if not gl and isinstance(aa.get("globalAllocationMap"), dict):
+        gm = aa.get("globalAllocationMap", {})
+        gl = {
+            "equity": gm.get("assetAllocEquity"),
+            "fixed_income": gm.get("assetAllocFixedIncome"),
+            "bond": gm.get("assetAllocFixedIncome"),
+            "cash": gm.get("assetAllocCash"),
+            "convertible": gm.get("assetAllocConvertible"),
+            "preferred": gm.get("assetAllocPreferred"),
+            "other": gm.get("assetAllocOther"),
+        }
+
     if not gl:
         return None
 
     return {
         "isin_map":       _safe_str(isin, 100),
         "scheme_code":    scheme_code,
-        "portfolio_date": _safe_str(aa.get("portfolio_date"), 510),
+        "portfolio_date": _safe_str(aa.get("portfolio_date") or aa.get("portfolioDate") or aa.get("portfolioDateGlobal"), 510),
         "equity":         _safe_float(_nested_net(gl, "equity")),
         "fixed_income":   _safe_float(_nested_net(gl, "fixed_income")),
         "bond":           _safe_float(_nested_net(gl, "bond")),
@@ -564,6 +737,7 @@ def push_fund_to_sql(fund: dict) -> dict:
     fi = fund.get("fund_identifier", {})
     isin = fi.get("isin") or fund.get("_id", "")
     scheme_code = _safe_str(fi.get("cmots_scheme_code"), 510) or ""
+    use_scheme_code_key = bool(scheme_code)
 
     stats = {"basic": 0, "risk": 0, "sector": 0, "security": 0, "analytics": 0}
 
@@ -574,23 +748,32 @@ def push_fund_to_sql(fund: dict) -> dict:
         _insert_row(cur, "tbl_scheme_basic_details_v2", row)
         stats["basic"] = 1
 
-        # ── 2. Risk metrics (upsert by scheme_code) ──
-        _delete_existing(cur, "tbl_scheme_level_risk_v2", "scheme_code", scheme_code)
+        # ── 2. Risk metrics (upsert per fund; fallback to isin_map when scheme_code missing) ──
+        if use_scheme_code_key:
+            _delete_existing(cur, "tbl_scheme_level_risk_v2", "scheme_code", scheme_code)
+        else:
+            _delete_existing(cur, "tbl_scheme_level_risk_v2", "isin_map", isin)
         risk_rows = _extract_risk_rows(fund)
         for r in risk_rows:
             r["from_date"] = r.get("from_date") or now
             _insert_row(cur, "tbl_scheme_level_risk_v2", r)
         stats["risk"] = len(risk_rows)
 
-        # ── 3. Sector holdings (upsert by scheme_code) ──
-        _delete_existing(cur, "tbl_scheme_sector_holding_v2", "scheme_code", scheme_code)
+        # ── 3. Sector holdings (upsert per fund; fallback to isin_map when scheme_code missing) ──
+        if use_scheme_code_key:
+            _delete_existing(cur, "tbl_scheme_sector_holding_v2", "scheme_code", scheme_code)
+        else:
+            _delete_existing(cur, "tbl_scheme_sector_holding_v2", "isin_map", isin)
         sector_rows = _extract_sector_rows(fund)
         for r in sector_rows:
             _insert_row(cur, "tbl_scheme_sector_holding_v2", r)
         stats["sector"] = len(sector_rows)
 
-        # ── 4. Security holdings (upsert by scheme_code) ──
-        _delete_existing(cur, "tbl_scheme_security_holding_v2", "scheme_code", scheme_code)
+        # ── 4. Security holdings (upsert per fund; fallback to isin_map when scheme_code missing) ──
+        if use_scheme_code_key:
+            _delete_existing(cur, "tbl_scheme_security_holding_v2", "scheme_code", scheme_code)
+        else:
+            _delete_existing(cur, "tbl_scheme_security_holding_v2", "isin_map", isin)
         security_rows = _extract_security_rows(fund)
         for r in security_rows:
             _insert_row(cur, "tbl_scheme_security_holding_v2", r)
@@ -605,7 +788,7 @@ def push_fund_to_sql(fund: dict) -> dict:
 
         conn.commit()
         logger.info(
-            "SQL ✓ %s → basic=%d risk=%d sector=%d security=%d analytics=%d",
+            "SQL OK %s -> basic=%d risk=%d sector=%d security=%d analytics=%d",
             isin, stats["basic"], stats["risk"], stats["sector"],
             stats["security"], stats["analytics"],
         )

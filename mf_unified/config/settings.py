@@ -139,9 +139,19 @@ SAVE_JSON: bool = _bool(os.getenv("SAVE_JSON"), True)
 SAVE_MONGO: bool = _bool(os.getenv("SAVE_MONGO"), False)
 
 # MongoDB
-MONGO_URI: str = os.getenv("MONGO_URI", "mongodb://localhost:27017")
-MONGO_DB: str = os.getenv("MONGO_DB", "mf_database")
-MONGO_COLLECTION: str = os.getenv("MONGO_COLLECTION", "unified_funds")
+MONGO_URI: str = os.getenv("MONGO_URI", "mongodb://sa:963852@192.168.102.120/")
+MONGO_DB: str = (
+    os.getenv("MONGO_DB")
+    or os.getenv("DATABASE")
+    or os.getenv("database")
+    or "WEB_SCRAPING"
+)
+MONGO_COLLECTION: str = (
+    os.getenv("MONGO_COLLECTION")
+    or os.getenv("COLLECTION_NAME")
+    or os.getenv("collection_name")
+    or "MF_DATA"
+)
 
 # Directories
 OUTPUT_DIR: str = os.getenv("OUTPUT_DIR", "data")
@@ -150,7 +160,15 @@ FUNDS_DIR: Path = DATA_DIR / "funds"
 MERGED_FUNDS_DIR: Path = DATA_DIR / "merged"
 LOGS_DIR: Path = PROJECT_ROOT / "logs"
 LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
-MONGO_MERGED_COLLECTION: str = os.getenv("MONGO_MERGED_COLLECTION", "unified_merged_funds")
+MONGO_MERGED_COLLECTION: str = (
+    os.getenv("MONGO_MERGED_COLLECTION")
+    or os.getenv("COLLECTION_NAME")
+    or os.getenv("collection_name")
+    or "MF_DATA"
+)
+
+# MS-only funds directory (pre-scraped Morningstar-only JSONs)
+MS_ONLY_FUNDS_DIR: Path = PROJECT_ROOT / os.getenv("MS_ONLY_FUNDS_DIR", "../morning star/output/funds")
 
 # Ensure dirs exist
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -173,6 +191,7 @@ def print_config_summary():
         print(f"  Mongo URI         : {MONGO_URI}")
         print(f"  Mongo DB          : {MONGO_DB}")
         print(f"  Mongo Collection  : {MONGO_COLLECTION}")
+        print(f"  Mongo Merged Col  : {MONGO_MERGED_COLLECTION}")
     print(f"  Dhan Base URL     : {DHAN_BASE_URL}")
     print(f"  MS Base URL       : {MS_API_BASE_URL}")
     ms_enabled = ms_get_enabled_apis()

@@ -25,12 +25,16 @@ class UnifiedFundTransformer:
         fund_quote = api_data.get("fund_quote", {})
         portfolio = api_data.get("portfolio_holdings", {})
         people = api_data.get("people", {})
+        isin = fund_quote.get("isin")
+        fund_name = data.get("fund_name") or fund_quote.get("investmentName")
 
         unified = {
-            "_id": data.get("sec_id") or fund_quote.get("secId"),
+            "_id": isin or data.get("sec_id") or fund_quote.get("secId"),
+            "isin": isin,
+            "name": fund_name,
 
             "fund_identifier": {
-                "isin": fund_quote.get("isin"),
+                "isin": isin,
                 "fund_code": data.get("fund_code"),
                 "sec_id": data.get("sec_id"),
                 "bse_scheme_code": None,
@@ -42,7 +46,7 @@ class UnifiedFundTransformer:
             },
 
             "fund_basic_info": {
-                "fund_name": data.get("fund_name") or fund_quote.get("investmentName"),
+                "fund_name": fund_name,
                 "fund_name_short": None,
                 "fund_house": data.get("fund_house"),
                 "category": data.get("category"),
@@ -667,17 +671,38 @@ class UnifiedFundTransformer:
 
     def _extract_morningstar_holdings(self, portfolio: Dict) -> List[Dict]:
         holdings = []
-        equity_page = portfolio.get("equityHoldingPage", {})
-        if isinstance(equity_page.get("holdingList"), list):
-            for h in equity_page["holdingList"]:
+
+        # Morningstar payload may provide holdings in multiple pages.
+        # For FOF / allocation funds, otherHoldingPage is typically populated.
+        pages = [
+            portfolio.get("equityHoldingPage", {}),
+            portfolio.get("boldHoldingPage", {}),
+            portfolio.get("otherHoldingPage", {}),
+        ]
+
+        for page in pages:
+            holding_list = page.get("holdingList") if isinstance(page, dict) else None
+            if not isinstance(holding_list, list):
+                continue
+
+            for h in holding_list:
                 holdings.append({
                     "securityName": h.get("securityName"),
                     "isin": h.get("isin"),
                     "ticker": h.get("ticker"),
                     "weighting": h.get("weighting"),
-                    "sector": h.get("globalSector"),
+                    "sector": h.get("sector") or h.get("primarySectorName") or h.get("secondarySectorName") or h.get("superSectorName"),
                     "country": h.get("country"),
+                    "holdingType": h.get("holdingType"),
+                    "marketValue": h.get("marketValue"),
+                    "numberOfShares": h.get("numberOfShare") or h.get("numberOfShares"),
+                    "coupon": h.get("coupon"),
+                    "rating": h.get("morningstarRating"),
+                    "equivRating": h.get("bestRatingType"),
+                    "isin_security": h.get("isin"),
+                    "as_on_date": portfolio.get("portfolioLastestDateFooter") or portfolio.get("holdingSummary", {}).get("portfolioDate"),
                 })
+
         return holdings
 
     def _extract_dhan_returns(self, rr: Dict) -> Dict:
