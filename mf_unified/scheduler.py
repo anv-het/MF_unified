@@ -2,8 +2,8 @@
 MF Unified Scraper - Scheduler
 ================================
 Runs the full merged scraping pipeline TWICE per month:
-  • Window 1 : day  7 – 9  of the month  (e.g. 7th, 8th, 9th)
-  • Window 2  : day 19 – 21 of the month  (e.g. 19th, 20th, 21st)
+  • Window 1 : day  7 TO 9  of the month  (e.g. 7th, 8th, 9th)
+  • Window 2  : day 19 TO 21 of the month  (e.g. 19th, 20th, 21st)
 
 Within each window the run triggers exactly ONCE.
 A lightweight JSON state file (`data/scheduler_state.json`) is used to
