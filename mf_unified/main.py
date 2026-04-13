@@ -32,12 +32,14 @@ import argparse
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 
 from config.settings import (
     PRIMARY_SOURCE, FALLBACK_ENABLED, FALLBACK_THRESHOLD,
     START_INDEX, END_INDEX, SAVE_JSON, SAVE_MONGO,
     DHAN_PAGE_SIZE, DATA_DIR, print_config_summary,
 )
+from health.bootstrap import start_health_api_if_enabled
 from utils.logger import get_logger
 from utils.helpers import save_json, load_json
 
@@ -87,6 +89,8 @@ Examples:
                         help="Disable live SQL push during merged pipeline run")
     merged.add_argument("--refresh-lists", action="store_true",
                         help="Force re-fetch fund lists from API/CSV instead of using cached JSON")
+    merged.add_argument("--schedule", action="store_true",
+                        help="Run the twice-monthly scheduler loop instead of a one-shot scrape")
 
     # -- Source --
     parser.add_argument("--source", type=str, choices=["dhan", "morningstar"],
@@ -140,11 +144,21 @@ Examples:
                         help="Skip MongoDB even if SAVE_MONGO=true")
     parser.add_argument("--no-fallback", action="store_true",
                         help="Disable automatic fallback for this run")
+    parser.add_argument("--no-health-server", action="store_true",
+                        help=argparse.SUPPRESS)
+
+    # -- Scheduler --
+    scheduler_grp = parser.add_argument_group("Scheduler options")
+    scheduler_grp.add_argument("--check-interval", type=int, default=60,
+                               metavar="MINUTES",
+                               help="How often scheduler mode checks for an active window")
+    scheduler_grp.add_argument("--force-run", action="store_true",
+                               help="Scheduler mode only: run scraper immediately and exit")
 
     # -- SQL Server push --
     sql_grp = parser.add_argument_group("SQL Server options")
     sql_grp.add_argument("--push-sql", action="store_true",
-                         help="Push all merged JSONs from data/merged/ into SQL Server v2 tables")
+                         help="Push all merged JSONs from data/merged/ into SQL Server tables")
 
     # -- MongoDB push --
     mongo_grp = parser.add_argument_group("MongoDB options")
@@ -497,6 +511,7 @@ def _merged_summary(stats, elapsed):
         logger.info(f"  Dhan + MS merged : {stats.get('merged_both', 0)}")
         logger.info(f"  Dhan only        : {stats.get('dhan_only', 0)}")
         logger.info(f"  MS only          : {stats.get('ms_only', 0)}")
+        logger.info(f"  Skipped (resume) : {stats.get('skipped', 0)}")
         logger.info(f"  Total success    : {ok}")
         logger.info(f"  Failed           : {stats.get('failed', 0)}")
     logger.info(f"  Elapsed time     : {elapsed:.1f}s ({elapsed / 60:.1f}m)")
@@ -515,7 +530,7 @@ def _merged_summary(stats, elapsed):
 # -------------------------------------------------------------
 
 def _run_push_sql():
-    """Push all merged JSONs from data/merged/ to SQL Server v2 tables."""
+    """Push all merged JSONs from data/merged/ to SQL Server tables."""
     from services.mssql_service import push_all_merged_funds, ensure_tables
     logger.info("=" * 60)
     logger.info("  SQL Server Push - data/merged/ -> MUTUAL_FUND_NEW")
@@ -568,6 +583,21 @@ def main():
     args = parse_args()
     t_start = time.time()
 
+    if args.schedule:
+        from scheduler import run_scheduler
+
+        start_health_api_if_enabled(Path(__file__).resolve().parent, logger=logger)
+        run_scheduler(
+            check_interval_minutes=args.check_interval,
+            dry_run=args.dry_run,
+            force_run=args.force_run,
+            start_health_server=False,
+        )
+        return
+
+    if not args.no_health_server:
+        start_health_api_if_enabled(Path(__file__).resolve().parent, logger=logger)
+
     # Default behaviour: plain `python main.py` should run unified merged pipeline.
     has_explicit_mode = any([
         args.merged,
@@ -584,6 +614,7 @@ def main():
         bool(args.push_mongo),
         bool(args.list_only),
         bool(args.dry_run),
+        bool(args.schedule),
     ])
     if not has_explicit_mode:
         args.merged = True

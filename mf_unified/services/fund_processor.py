@@ -494,6 +494,46 @@ def _fetch_ms_fund_data(ms_session, fund: Dict) -> Optional[Dict[str, Any]]:
 _isin_secid_map: Optional[Dict[str, str]] = None
 
 
+def _load_already_merged_keys() -> set:
+    """
+    Collect identifiers already present in data/merged/.
+
+    Returns a set containing any discovered values from:
+    - _id
+    - fund_identifier.isin
+    - fund_identifier.sec_id
+    - fund_identifier.fund_code
+    """
+    import json
+    from pathlib import Path
+
+    merged_dir = Path("data") / "merged"
+    already_done: set = set()
+
+    if not merged_dir.exists():
+        return already_done
+
+    for jf in merged_dir.glob("*.json"):
+        try:
+            with open(jf, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+
+            fund_id = data.get("fund_identifier", {})
+            for key in (
+                data.get("_id", ""),
+                fund_id.get("isin", ""),
+                fund_id.get("sec_id", ""),
+                fund_id.get("fund_code", ""),
+            ):
+                value = (key or "").strip()
+                if value:
+                    already_done.add(value)
+        except Exception:
+            continue
+
+    return already_done
+
+
 def _fetch_morningstar_by_isin(
     ms_session, isin: str, dhan_name: str = ""
 ) -> Optional[Dict[str, Any]]:
@@ -699,9 +739,14 @@ def process_merged_all_funds(
         "merged_both": 0,
         "dhan_only": 0,
         "ms_only": 0,
+        "skipped": 0,
         "failed": 0,
         "failed_funds": [],
     }
+
+    # Resume support: always skip funds already present in data/merged.
+    already_done = _load_already_merged_keys()
+    logger.info(f"Resume checkpoint: {len(already_done)} existing merged identifiers")
 
     # ── 1. Fetch FULL Dhan fund list (incremental — append-only) ──
     from services.fund_list_store import sync_dhan_fund_list, load_dhan_fund_list
@@ -758,6 +803,12 @@ def process_merged_all_funds(
             f"({idx + 1}/{total}) {name}"
         )
 
+        # Skip if this Dhan fund was already merged in a previous run.
+        if isin and isin in already_done:
+            stats["skipped"] += 1
+            logger.info(f"    ↷ Skipped (already merged): {isin}")
+            continue
+
         try:
             # Fetch Dhan
             dhan_raw = _process_fund_dhan(dhan_session, fund_id)
@@ -803,6 +854,18 @@ def process_merged_all_funds(
             save_merged_fund(merged, fund_key)
             upsert_merged_fund(merged)
 
+            merged_id = merged.get("_id", "")
+            merged_ident = merged.get("fund_identifier", {})
+            for key in (
+                merged_id,
+                merged_ident.get("isin", ""),
+                merged_ident.get("sec_id", ""),
+                merged_ident.get("fund_code", ""),
+            ):
+                value = (key or "").strip()
+                if value:
+                    already_done.add(value)
+
             if push_sql:
                 try:
                     from services.mssql_service import push_fund_to_sql
@@ -833,6 +896,8 @@ def process_merged_all_funds(
         remaining = [
             f for f in ms_funds
             if f.get("fund_code", "") not in ms_used_codes
+            and f.get("fund_code", "") not in already_done
+            and f.get("isin", "") not in already_done
         ]
         logger.info(
             f"Step 4/4: Processing {len(remaining)} "
@@ -851,6 +916,18 @@ def process_merged_all_funds(
 
                     save_merged_fund(merged, fund_name or fund_code)
                     upsert_merged_fund(merged)
+
+                    merged_id = merged.get("_id", "")
+                    merged_ident = merged.get("fund_identifier", {})
+                    for key in (
+                        merged_id,
+                        merged_ident.get("isin", ""),
+                        merged_ident.get("sec_id", ""),
+                        merged_ident.get("fund_code", ""),
+                    ):
+                        value = (key or "").strip()
+                        if value:
+                            already_done.add(value)
 
                     if push_sql:
                         try:
@@ -890,6 +967,7 @@ def process_merged_all_funds(
     logger.info(f"  Dhan + MS merged : {stats['merged_both']}")
     logger.info(f"  Dhan only        : {stats['dhan_only']}")
     logger.info(f"  MS only          : {stats['ms_only']}")
+    logger.info(f"  Skipped (resume) : {stats['skipped']}")
     logger.info(f"  Total success    : {ok}")
     logger.info(f"  Failed           : {stats['failed']}")
     logger.info("═" * 60)
@@ -911,9 +989,6 @@ def process_ms_only_funds(
 
     Returns a summary stats dict.
     """
-    import json as _json
-    from pathlib import Path as _Path
-
     logger.info("═" * 60)
     logger.info("  MS-ONLY PIPELINE — Starting")
     logger.info("═" * 60)
@@ -927,22 +1002,8 @@ def process_ms_only_funds(
         return stats
     logger.info(f"Loaded {len(ms_funds)} Morningstar funds")
 
-    # Collect already-merged ISINs / sec_ids to skip
-    merged_dir = _Path("data") / "merged"
-    already_done: set = set()
-    if merged_dir.exists():
-        for jf in merged_dir.glob("*.json"):
-            try:
-                with open(jf, encoding="utf-8") as fh:
-                    d = _json.load(fh)
-                isin = d.get("_id") or d.get("fund_identifier", {}).get("isin", "")
-                sec_id = d.get("fund_identifier", {}).get("sec_id", "")
-                if isin:
-                    already_done.add(isin)
-                if sec_id:
-                    already_done.add(sec_id)
-            except Exception:
-                pass
+    # Collect already-merged identifiers to skip
+    already_done = _load_already_merged_keys()
     logger.info(f"Already merged: {len(already_done)} funds (will skip)")
 
     # Filter to only unprocessed funds
@@ -979,6 +1040,18 @@ def process_ms_only_funds(
 
                 save_merged_fund(merged, fund_name or fund_code)
                 upsert_merged_fund(merged)
+
+                merged_id = merged.get("_id", "")
+                merged_ident = merged.get("fund_identifier", {})
+                for key in (
+                    merged_id,
+                    merged_ident.get("isin", ""),
+                    merged_ident.get("sec_id", ""),
+                    merged_ident.get("fund_code", ""),
+                ):
+                    value = (key or "").strip()
+                    if value:
+                        already_done.add(value)
 
                 if push_sql:
                     try:

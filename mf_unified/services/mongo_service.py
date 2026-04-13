@@ -95,6 +95,19 @@ def bulk_upsert_funds(funds: List[Dict[str, Any]]) -> int:
 _merged_collection = None
 
 
+def _isin_truncate_filter(isin: str) -> Dict[str, Any]:
+    """Build a robust filter to remove stale docs for the same ISIN."""
+    return {
+        "$or": [
+            {"_id": isin},
+            {"isin": isin},
+            {"fund_identifier.isin": isin},
+            {"fund_identifier.isin_growth": isin},
+            {"fund_identifier.isin_dividend": isin},
+        ]
+    }
+
+
 def _get_merged_collection():
     """Lazy-connect and return the merged-funds collection."""
     global _client, _merged_collection
@@ -162,8 +175,8 @@ def upsert_merged_fund(fund_data: Dict[str, Any]) -> bool:
             if key not in doc:
                 doc[key] = value
 
-        # Per-ISIN refresh: replace only the incoming ISIN document.
-        col.delete_many({"_id": isin})
+        # Per-ISIN refresh: remove stale variants for this ISIN, then insert.
+        col.delete_many(_isin_truncate_filter(isin))
         col.insert_one(dict(doc))
         logger.debug(f"MongoDB merged upsert OK (refreshed): {isin}")
         return True
@@ -234,8 +247,8 @@ def push_single_fund_to_mongo(file_path: str) -> Dict[str, Any]:
         return result
 
     try:
-        # Delete existing document for this ISIN, then insert fresh
-        col.delete_many({"_id": isin})
+        # Delete existing document variants for this ISIN, then insert fresh
+        col.delete_many(_isin_truncate_filter(isin))
         col.insert_one(dict(doc))
         result["status"] = "success"
         logger.debug(f"MongoDB push OK: {isin} — {fund_name}")

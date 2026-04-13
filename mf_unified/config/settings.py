@@ -138,6 +138,12 @@ END_INDEX: int = _int(os.getenv("END_INDEX"), 2000)
 SAVE_JSON: bool = _bool(os.getenv("SAVE_JSON"), True)
 SAVE_MONGO: bool = _bool(os.getenv("SAVE_MONGO"), False)
 
+# Health API
+HEALTH_API_ENABLED: bool = _bool(os.getenv("HEALTH_API_ENABLED"), True)
+HEALTH_API_HOST: str = os.getenv("HEALTH_API_HOST", "127.0.0.1")
+HEALTH_API_PORT: int = _int(os.getenv("HEALTH_API_PORT"), 8282)
+HEALTH_STATE_FILE: Path = PROJECT_ROOT / os.getenv("HEALTH_STATE_FILE", ".health/state.json")
+
 # MongoDB
 MONGO_URI: str = os.getenv("MONGO_URI", "mongodb://sa:963852@192.168.102.120/")
 MONGO_DB: str = (
@@ -175,6 +181,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 FUNDS_DIR.mkdir(parents=True, exist_ok=True)
 MERGED_FUNDS_DIR.mkdir(parents=True, exist_ok=True)
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
+HEALTH_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
 
 
 def print_config_summary():
@@ -198,3 +205,4 @@ def print_config_summary():
     print(f"  MS APIs Enabled   : {len(ms_enabled)}/{len(MS_API_SWITCHES)}")
     print(f"  Output Dir        : {DATA_DIR}")
     print("=" * 70)
+

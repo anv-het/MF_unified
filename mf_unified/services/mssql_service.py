@@ -1,14 +1,16 @@
 """
-SQL Server service — push merged fund data into MUTUAL_FUND_NEW database.
+SQL Server service — push merged fund data into two SQL Server databases.
 
-Tables created / populated (all *_v2 to avoid clashing with originals):
-  • tbl_scheme_basic_details_v2
-  • tbl_scheme_level_risk_v2
-  • tbl_scheme_sector_holding_v2
-  • tbl_scheme_security_holding_v2
-  • tbl_mf_scheme_analytics_v2  (asset allocation global net values)
+Tables created / populated:
+    • tbl_scheme_basic_details
+    • tbl_scheme_level_risk
+    • tbl_scheme_sector_holding
+    • tbl_scheme_security_holding
+    • tbl_mf_scheme_analytics
 
-Connection string built from .env or defaults.
+Write order per fund:
+    1) primary target (host 192.168.102.125 / db MUTUAL_FUND by default)
+    2) secondary target (host 192.168.102.120 / db MUTUAL_FUND_NEW by default)
 """
 
 import json
@@ -23,7 +25,13 @@ from utils.logger import get_logger
 
 logger = get_logger("mssql_service")
 
-# Shared AMC code mapping for tbl_scheme_basic_details_v2.amc_code
+TABLE_BASIC = "tbl_scheme_basic_details"
+TABLE_RISK = "tbl_scheme_level_risk"
+TABLE_SECTOR = "tbl_scheme_sector_holding"
+TABLE_SECURITY = "tbl_scheme_security_holding"
+TABLE_ANALYTICS = "tbl_mf_scheme_analytics"
+
+# Shared AMC code mapping for tbl_scheme_basic_details.amc_code
 _AMC_CODE_MAP = {
     "360 one": "AMC17",
     "aditya birla sun life": "AMC1",
@@ -72,7 +80,7 @@ _AMC_CODE_MAP = {
 # Connection
 # ──────────────────────────────────────────────────────────
 
-_conn: Optional[pyodbc.Connection] = None
+_connections: Dict[str, pyodbc.Connection] = {}
 
 
 def _str_env(key: str, default: str) -> str:
@@ -80,47 +88,147 @@ def _str_env(key: str, default: str) -> str:
     return os.getenv(key, default)
 
 
-def get_connection() -> pyodbc.Connection:
-    global _conn
-    if _conn is not None:
-        try:
-            _conn.cursor().execute("SELECT 1")
-            return _conn
-        except Exception:
-            _conn = None
-    _conn = pyodbc.connect(
-        f"DRIVER={{SQL Server}};"
-        f"SERVER={_str_env('MSSQL_HOST', '192.168.102.120')};"
-        f"DATABASE={_str_env('MSSQL_DB', 'MUTUAL_FUND_NEW')};"
-        f"UID={_str_env('MSSQL_USER', 'sa')};"
-        f"PWD={_str_env('MSSQL_PASS', '963852')};",
-        timeout=15,
+def _bool_env(key: str, default: bool) -> bool:
+    """Read bool env var with common truthy values."""
+    raw = os.getenv(key)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+def _resolve_odbc_driver(preferred_driver: str = "") -> str:
+    """Pick an installed SQL Server ODBC driver, with env override support."""
+    env_driver = (preferred_driver or os.getenv("MSSQL_ODBC_DRIVER", "")).strip()
+    try:
+        installed = [d.strip() for d in pyodbc.drivers() if d and d.strip()]
+    except Exception:
+        installed = []
+
+    if env_driver:
+        if env_driver in installed:
+            return env_driver
+        logger.warning(
+            "MSSQL_ODBC_DRIVER '%s' is not installed. Installed drivers: %s. Falling back.",
+            env_driver,
+            installed,
+        )
+
+    preferred = [
+        "ODBC Driver 18 for SQL Server",
+        "ODBC Driver 17 for SQL Server",
+        "SQL Server",
+    ]
+    for drv in preferred:
+        if drv in installed:
+            return drv
+
+    # Legacy Windows fallback only; on Linux/macOS this is usually unavailable.
+    if os.name == "nt":
+        return "SQL Server"
+
+    raise RuntimeError(
+        "No SQL Server ODBC driver found. "
+        f"Installed drivers: {installed or '[]'}. "
+        "Install 'ODBC Driver 18 for SQL Server' (or 17), "
+        "or set MSSQL_ODBC_DRIVER to an installed driver name."
     )
-    _conn.autocommit = False
-    logger.info("MSSQL connected -> %s", _str_env("MSSQL_DB", "MUTUAL_FUND_NEW"))
-    return _conn
+
+
+def _sql_targets() -> List[Dict[str, str]]:
+    """Return ordered SQL targets: primary first, secondary second."""
+    primary = {
+        "name": "primary",
+        "host": os.getenv("MSSQL_PRIMARY_HOST", os.getenv("MSSQL_HOST", "192.168.102.125")),
+        "db": os.getenv("MSSQL_PRIMARY_DB", os.getenv("MSSQL_DB", "MUTUAL_FUND")),
+        "user": os.getenv("MSSQL_PRIMARY_USER", os.getenv("MSSQL_USER", "sa")),
+        "password": os.getenv("MSSQL_PRIMARY_PASS", os.getenv("MSSQL_PASS", "")),
+        "driver": os.getenv("MSSQL_PRIMARY_ODBC_DRIVER", os.getenv("MSSQL_ODBC_DRIVER", "")),
+        "encrypt": os.getenv("MSSQL_PRIMARY_ENCRYPT", os.getenv("MSSQL_ENCRYPT", "yes")),
+        "trust": os.getenv(
+            "MSSQL_PRIMARY_TRUST_SERVER_CERTIFICATE",
+            os.getenv("MSSQL_TRUST_SERVER_CERTIFICATE", "yes"),
+        ),
+    }
+    secondary = {
+        "name": "secondary",
+        "host": os.getenv("MSSQL_SECONDARY_HOST", "192.168.102.120"),
+        "db": os.getenv("MSSQL_SECONDARY_DB", "MUTUAL_FUND_NEW"),
+        "user": os.getenv("MSSQL_SECONDARY_USER", primary["user"]),
+        "password": os.getenv("MSSQL_SECONDARY_PASS", primary["password"]),
+        "driver": os.getenv("MSSQL_SECONDARY_ODBC_DRIVER", primary["driver"]),
+        "encrypt": os.getenv("MSSQL_SECONDARY_ENCRYPT", primary["encrypt"]),
+        "trust": os.getenv("MSSQL_SECONDARY_TRUST_SERVER_CERTIFICATE", primary["trust"]),
+    }
+
+    targets = [primary]
+    if (secondary["host"], secondary["db"]) != (primary["host"], primary["db"]):
+        targets.append(secondary)
+    return targets
+
+
+def _target_key(target: Dict[str, str]) -> str:
+    return f"{target['host']}|{target['db']}|{target['user']}"
+
+
+def get_connection(target: Optional[Dict[str, str]] = None) -> pyodbc.Connection:
+    target = target or _sql_targets()[0]
+    key = _target_key(target)
+
+    existing = _connections.get(key)
+    if existing is not None:
+        try:
+            existing.cursor().execute("SELECT 1")
+            return existing
+        except Exception:
+            try:
+                existing.close()
+            except Exception:
+                pass
+            _connections.pop(key, None)
+
+    driver = _resolve_odbc_driver(target.get("driver", ""))
+    conn_str = (
+        f"DRIVER={{{driver}}};"
+        f"SERVER={target['host']};"
+        f"DATABASE={target['db']};"
+        f"UID={target['user']};"
+        f"PWD={target['password']};"
+        f"Encrypt={target['encrypt']};"
+        f"TrustServerCertificate={target['trust']};"
+    )
+    conn = pyodbc.connect(conn_str, timeout=15)
+    conn.autocommit = False
+    _connections[key] = conn
+    logger.info(
+        "MSSQL connected -> %s@%s (driver=%s, encrypt=%s, trust_server_cert=%s)",
+        target["db"],
+        target["host"],
+        driver,
+        target["encrypt"],
+        target["trust"],
+    )
+    return conn
 
 
 def close():
-    global _conn
-    if _conn:
+    for key, conn in list(_connections.items()):
         try:
-            _conn.close()
+            conn.close()
         except Exception:
             pass
-        _conn = None
-        logger.info("MSSQL connection closed.")
+        _connections.pop(key, None)
+    logger.info("MSSQL connections closed.")
 
 
 # ──────────────────────────────────────────────────────────
-# DDL — create v2 tables (idempotent)
+# DDL — create target tables (idempotent)
 # ──────────────────────────────────────────────────────────
 
 _DDL_STATEMENTS: List[str] = [
-    # ── 1. tbl_scheme_basic_details_v2 ──
+    # ── 1. tbl_scheme_basic_details ──
     """
-    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tbl_scheme_basic_details_v2')
-    CREATE TABLE tbl_scheme_basic_details_v2 (
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tbl_scheme_basic_details')
+    CREATE TABLE tbl_scheme_basic_details (
         id                              INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
         isin_map                        NVARCHAR(100)  NOT NULL,
         amc_code                        NVARCHAR(1000) NULL,
@@ -159,10 +267,10 @@ _DDL_STATEMENTS: List[str] = [
     );
     """,
 
-    # ── 2. tbl_scheme_level_risk_v2 ──
+    # ── 2. tbl_scheme_level_risk ──
     """
-    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tbl_scheme_level_risk_v2')
-    CREATE TABLE tbl_scheme_level_risk_v2 (
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tbl_scheme_level_risk')
+    CREATE TABLE tbl_scheme_level_risk (
         id                INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
         isin_map          NVARCHAR(100)  NULL,
         scheme_code       NVARCHAR(510) NOT NULL,
@@ -190,18 +298,18 @@ _DDL_STATEMENTS: List[str] = [
     IF EXISTS (
         SELECT 1
         FROM INFORMATION_SCHEMA.COLUMNS
-        WHERE TABLE_NAME = 'tbl_scheme_level_risk_v2'
+                WHERE TABLE_NAME = 'tbl_scheme_level_risk'
           AND COLUMN_NAME = 'scheme_code'
           AND IS_NULLABLE = 'NO'
     )
-    ALTER TABLE tbl_scheme_level_risk_v2
+        ALTER TABLE tbl_scheme_level_risk
     ALTER COLUMN scheme_code NVARCHAR(510) NULL;
     """,
 
-    # ── 3. tbl_scheme_sector_holding_v2 ──
+        # ── 3. tbl_scheme_sector_holding ──
     """
-    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tbl_scheme_sector_holding_v2')
-    CREATE TABLE tbl_scheme_sector_holding_v2 (
+        IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tbl_scheme_sector_holding')
+        CREATE TABLE tbl_scheme_sector_holding (
         id            INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
         isin_map      NVARCHAR(100)  NULL,
         scheme_code   NVARCHAR(510) NULL,
@@ -212,10 +320,10 @@ _DDL_STATEMENTS: List[str] = [
     );
     """,
 
-    # ── 4. tbl_scheme_security_holding_v2 ──
+    # ── 4. tbl_scheme_security_holding ──
     """
-    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tbl_scheme_security_holding_v2')
-    CREATE TABLE tbl_scheme_security_holding_v2 (
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tbl_scheme_security_holding')
+    CREATE TABLE tbl_scheme_security_holding (
         id                   INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
         isin_map             NVARCHAR(100)  NULL,
         scheme_code          NVARCHAR(510) NOT NULL,
@@ -237,10 +345,10 @@ _DDL_STATEMENTS: List[str] = [
     );
     """,
 
-    # ── 5. tbl_mf_scheme_analytics_v2 (asset allocation global net) ──
+    # ── 5. tbl_mf_scheme_analytics (asset allocation global net) ──
     """
-    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tbl_mf_scheme_analytics_v2')
-    CREATE TABLE tbl_mf_scheme_analytics_v2 (
+    IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'tbl_mf_scheme_analytics')
+    CREATE TABLE tbl_mf_scheme_analytics (
         id              INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
         isin_map        NVARCHAR(100)  NOT NULL,
         scheme_code     NVARCHAR(510)  NULL,
@@ -252,24 +360,62 @@ _DDL_STATEMENTS: List[str] = [
         convertible     FLOAT          NULL,
         preferred       FLOAT          NULL,
         other           FLOAT          NULL,
+          giant           FLOAT          NULL,
+          large           FLOAT          NULL,
+          medium          FLOAT          NULL,
+          small           FLOAT          NULL,
+          micro           FLOAT          NULL,
         createdAt       DATETIMEOFFSET NOT NULL DEFAULT SYSDATETIMEOFFSET(),
         updatedAt       DATETIMEOFFSET NOT NULL DEFAULT SYSDATETIMEOFFSET()
     );
     """,
+
+     # Backward-compatible column adds for existing tables.
+     """
+     IF OBJECT_ID('tbl_mf_scheme_analytics', 'U') IS NOT NULL
+         AND COL_LENGTH('tbl_mf_scheme_analytics', 'giant') IS NULL
+     ALTER TABLE tbl_mf_scheme_analytics ADD giant FLOAT NULL;
+     """,
+     """
+     IF OBJECT_ID('tbl_mf_scheme_analytics', 'U') IS NOT NULL
+         AND COL_LENGTH('tbl_mf_scheme_analytics', 'large') IS NULL
+     ALTER TABLE tbl_mf_scheme_analytics ADD large FLOAT NULL;
+     """,
+     """
+     IF OBJECT_ID('tbl_mf_scheme_analytics', 'U') IS NOT NULL
+         AND COL_LENGTH('tbl_mf_scheme_analytics', 'medium') IS NULL
+     ALTER TABLE tbl_mf_scheme_analytics ADD medium FLOAT NULL;
+     """,
+     """
+     IF OBJECT_ID('tbl_mf_scheme_analytics', 'U') IS NOT NULL
+         AND COL_LENGTH('tbl_mf_scheme_analytics', 'small') IS NULL
+     ALTER TABLE tbl_mf_scheme_analytics ADD small FLOAT NULL;
+     """,
+     """
+     IF OBJECT_ID('tbl_mf_scheme_analytics', 'U') IS NOT NULL
+         AND COL_LENGTH('tbl_mf_scheme_analytics', 'micro') IS NULL
+     ALTER TABLE tbl_mf_scheme_analytics ADD micro FLOAT NULL;
+     """,
 ]
 
 
 def ensure_tables():
-    """Create all v2 tables if they don't already exist."""
-    conn = get_connection()
-    cur = conn.cursor()
-    for ddl in _DDL_STATEMENTS:
-        try:
-            cur.execute(ddl)
-        except Exception as exc:
-            logger.error("DDL failed: %s", exc)
-    conn.commit()
-    logger.info("All v2 tables ensured.")
+    """Create target tables in both SQL targets if they don't already exist."""
+    for target in _sql_targets():
+        conn = get_connection(target)
+        cur = conn.cursor()
+        for ddl in _DDL_STATEMENTS:
+            try:
+                cur.execute(ddl)
+            except Exception as exc:
+                logger.error(
+                    "DDL failed on %s@%s: %s",
+                    target.get("db"),
+                    target.get("host"),
+                    exc,
+                )
+        conn.commit()
+        logger.info("Tables ensured on %s@%s", target.get("db"), target.get("host"))
 
 
 # ──────────────────────────────────────────────────────────
@@ -342,7 +488,7 @@ def _resolve_amc_code(amc_name: Optional[str]) -> Optional[str]:
 # ──────────────────────────────────────────────────────────
 
 def _extract_basic_details(fund: dict) -> dict:
-    """Extract one row for tbl_scheme_basic_details_v2."""
+    """Extract one row for tbl_scheme_basic_details."""
     fi = fund.get("fund_identifier", {})
     bi = fund.get("fund_basic_info", {})
     nav = fund.get("nav_info", {})
@@ -395,7 +541,7 @@ def _extract_basic_details(fund: dict) -> dict:
 
 
 def _extract_risk_rows(fund: dict) -> List[dict]:
-    """Extract risk metric rows (1Y/3Y/5Y/10Y) for tbl_scheme_level_risk_v2."""
+    """Extract risk metric rows (1Y/3Y/5Y/10Y) for tbl_scheme_level_risk."""
     fi = fund.get("fund_identifier", {})
     isin = fi.get("isin") or fund.get("_id", "")
     scheme_code = _safe_str(fi.get("cmots_scheme_code"), 510)
@@ -492,7 +638,7 @@ def _enrich_risk_with_market_volatility(fund: dict, risk_rows: List[dict]):
 
 
 def _extract_sector_rows(fund: dict) -> List[dict]:
-    """Extract rows for tbl_scheme_sector_holding_v2."""
+    """Extract rows for tbl_scheme_sector_holding."""
     fi = fund.get("fund_identifier", {})
     isin = fi.get("isin") or fund.get("_id", "")
     scheme_code = _safe_str(fi.get("cmots_scheme_code"), 510) or ""
@@ -508,6 +654,24 @@ def _extract_sector_rows(fund: dict) -> List[dict]:
     if not total_assets:
         aum_crores = _safe_float(other.get("aum_crores"))
         total_assets = aum_crores * 1e7 if aum_crores else None
+
+    def _collapse_sector_rows(rows: List[dict]) -> List[dict]:
+        collapsed = {}
+        for row in rows:
+            sector = _safe_str(row.get("sector"), 510)
+            as_on_date = _safe_str(row.get("as_on_date"), 50)
+            key = (sector, as_on_date)
+            bucket = collapsed.get(key)
+            if bucket is None:
+                bucket = dict(row)
+                bucket["holding_perc"] = _safe_float(bucket.get("holding_perc")) or 0.0
+                bucket["market_value"] = _safe_float(bucket.get("market_value")) or 0.0
+                collapsed[key] = bucket
+            else:
+                bucket["holding_perc"] += _safe_float(row.get("holding_perc")) or 0.0
+                bucket["market_value"] += _safe_float(row.get("market_value")) or 0.0
+
+        return list(collapsed.values())
 
     # MS-only unified docs may store sector allocation as dict (equity/fixed_income).
     if isinstance(sa, dict):
@@ -541,28 +705,101 @@ def _extract_sector_rows(fund: dict) -> List[dict]:
             or _to_yyyy_mm(fund.get("asset_allocation", {}).get("portfolioDate"))
         )
         rows = []
-        if isinstance(eq_fund, dict):
-            for sector_name, weight in eq_fund.items():
+
+        def _append_from_map(sector_map: dict):
+            for sector_name, weight in sector_map.items():
                 if sector_name in ("portfolioDate",):
                     continue
                 sector = _safe_str(sector_name, 510)
-                if not sector or sector == "NA":
+                hp = _safe_float(weight)
+                if not sector or sector == "NA" or hp is None:
                     continue
                 rows.append({
                     "isin_map": _safe_str(isin, 100),
                     "scheme_code": scheme_code,
                     "as_on_date": ym_date,
                     "sector": sector,
-                    "holding_perc": _safe_float(weight),
+                    "holding_perc": hp,
                     "market_value": (
-                        (_safe_float(weight) / 100.0) * total_assets
-                        if _safe_float(weight) is not None and total_assets is not None
+                        (hp / 100.0) * total_assets
+                        if total_assets is not None
                         else None
                     ),
                 })
-        return rows
+
+        if isinstance(eq_fund, dict):
+            _append_from_map(eq_fund)
+        if isinstance(fi_fund, dict):
+            _append_from_map(fi_fund)
+
+        # Dhan-only fallback: if the detailed sector API returns no usable rows,
+        # synthesize a single summary row from allocation data so ETF/FOF funds
+        # still expose a sector-like bucket (for example, 'other').
+        if not rows:
+            data_sources = fund.get("metadata", {}).get("data_sources", {})
+            primary_source = str(data_sources.get("primary", "")).lower()
+            if primary_source.startswith("dhan") or fund.get("source") == "dhan":
+                aa = fund.get("asset_allocation", {})
+                allocation_source = None
+                if isinstance(aa.get("global"), dict):
+                    allocation_source = aa.get("global", {})
+                elif isinstance(aa.get("allocationMap"), dict):
+                    allocation_source = aa.get("allocationMap", {})
+                elif isinstance(aa.get("globalAllocationMap"), dict):
+                    allocation_source = aa.get("globalAllocationMap", {})
+
+                bucket_map = {
+                    "equity": ["equity", "assetAllocEquity", "INDAssetAllocStock"],
+                    "fixed_income": ["fixed_income", "assetAllocFixedIncome"],
+                    "bond": ["bond", "assetAllocBond", "INDAssetAllocBond"],
+                    "cashAndEquivalents": ["cash", "assetAllocCash", "INDAssetAllocCash"],
+                    "other": ["other", "assetAllocOther", "INDAssetAllocOther"],
+                    "convertible": ["convertible", "assetAllocConvertible", "INDAssetAllocConvertible"],
+                    "preferred": ["preferred", "assetAllocPreferred", "INDAssetAllocPreferred"],
+                }
+
+                best_bucket = None
+                best_value = None
+                if isinstance(allocation_source, dict):
+                    for bucket_name, keys in bucket_map.items():
+                        for key in keys:
+                            node = allocation_source.get(key)
+                            if isinstance(node, dict):
+                                value = _safe_float(node.get("net"))
+                                if value is None:
+                                    value = _safe_float(node.get("netAllocation"))
+                            else:
+                                value = _safe_float(node)
+                            if value is None:
+                                continue
+                            if best_value is None or value > best_value:
+                                best_bucket = bucket_name
+                                best_value = value
+                            break
+
+                if best_bucket is not None and best_value is not None:
+                    rows.append({
+                        "isin_map": _safe_str(isin, 100),
+                        "scheme_code": scheme_code,
+                        "as_on_date": ym_date,
+                        "sector": best_bucket,
+                        "holding_perc": best_value,
+                        "market_value": (
+                            (best_value / 100.0) * total_assets
+                            if total_assets is not None
+                            else None
+                        ),
+                    })
+
+        return _collapse_sector_rows(rows)
 
     rows = []
+    fallback_ym_date = (
+        _to_yyyy_mm(fund.get("portfolio", {}).get("portfolio_date"))
+        or _to_yyyy_mm(fund.get("asset_allocation", {}).get("portfolio_date"))
+        or _to_yyyy_mm(fund.get("asset_allocation", {}).get("portfolioDate"))
+        or ""
+    )
     for item in sa:
         sector = _safe_str(item.get("pmd_sector"), 510)
         if not sector or sector == "NA":
@@ -581,17 +818,84 @@ def _extract_sector_rows(fund: dict) -> List[dict]:
             "holding_perc": hp,
             "market_value": mv,
         })
-    return rows
+
+    if not rows:
+        data_sources = fund.get("metadata", {}).get("data_sources", {})
+        primary_source = str(data_sources.get("primary", "")).lower()
+        if primary_source.startswith("dhan") or fund.get("source") == "dhan":
+            aa = fund.get("asset_allocation", {})
+            allocation_source = None
+            if isinstance(aa.get("global"), dict):
+                allocation_source = aa.get("global", {})
+            elif isinstance(aa.get("allocationMap"), dict):
+                allocation_source = aa.get("allocationMap", {})
+            elif isinstance(aa.get("globalAllocationMap"), dict):
+                allocation_source = aa.get("globalAllocationMap", {})
+
+            bucket_map = {
+                "equity": ["equity", "assetAllocEquity", "INDAssetAllocStock"],
+                "fixed_income": ["fixed_income", "assetAllocFixedIncome"],
+                "bond": ["bond", "assetAllocBond", "INDAssetAllocBond"],
+                "cashAndEquivalents": ["cash", "assetAllocCash", "INDAssetAllocCash"],
+                "other": ["other", "assetAllocOther", "INDAssetAllocOther"],
+                "convertible": ["convertible", "assetAllocConvertible", "INDAssetAllocConvertible"],
+                "preferred": ["preferred", "assetAllocPreferred", "INDAssetAllocPreferred"],
+            }
+
+            best_bucket = None
+            best_value = None
+            if isinstance(allocation_source, dict):
+                for bucket_name, keys in bucket_map.items():
+                    for key in keys:
+                        node = allocation_source.get(key)
+                        if isinstance(node, dict):
+                            value = _safe_float(node.get("net"))
+                            if value is None:
+                                value = _safe_float(node.get("netAllocation"))
+                        else:
+                            value = _safe_float(node)
+                        if value is None:
+                            continue
+                        if best_value is None or value > best_value:
+                            best_bucket = bucket_name
+                            best_value = value
+                        break
+
+            if best_bucket is not None and best_value is not None:
+                rows.append({
+                    "isin_map": _safe_str(isin, 100),
+                    "scheme_code": scheme_code,
+                    "as_on_date": fallback_ym_date,
+                    "sector": best_bucket,
+                    "holding_perc": best_value,
+                    "market_value": (
+                        (best_value / 100.0) * total_assets
+                        if total_assets is not None
+                        else None
+                    ),
+                })
+    return _collapse_sector_rows(rows)
 
 
 def _extract_security_rows(fund: dict) -> List[dict]:
-    """Extract rows for tbl_scheme_security_holding_v2."""
+    """Extract rows for tbl_scheme_security_holding."""
     fi = fund.get("fund_identifier", {})
     isin = fi.get("isin") or fund.get("_id", "")
     scheme_code = _safe_str(fi.get("cmots_scheme_code"), 510) or ""
     portfolio = fund.get("portfolio", {})
+    if not isinstance(portfolio, dict):
+        portfolio = {}
+
     holdings = portfolio.get("holdings", [])
-    pdate = portfolio.get("portfolio_date", "")
+    if not isinstance(holdings, list):
+        holdings = []
+
+    pdate = (
+        _safe_str(portfolio.get("portfolio_date"), 50)
+        or _safe_str(portfolio.get("portfolioDate"), 50)
+        or _safe_str(portfolio.get("portfolioDateCategory"), 50)
+        or ""
+    )
     # Format as_on_date as YYYY-MM only
     ym_date = pdate[:7] if len(pdate) >= 7 else pdate
 
@@ -662,12 +966,18 @@ def _determine_fund_cap_split(mca: dict) -> tuple:
 
 
 def _extract_analytics_row(fund: dict) -> Optional[dict]:
-    """Extract one row for tbl_mf_scheme_analytics_v2 (asset allocation global net)."""
+    """Extract one row for tbl_mf_scheme_analytics.
+
+    Includes:
+      - Asset allocation global net values
+      - Market-cap buckets (giant/large/medium/small/micro)
+    """
     fi = fund.get("fund_identifier", {})
     isin = fi.get("isin") or fund.get("_id", "")
     scheme_code = _safe_str(fi.get("cmots_scheme_code"), 510) or ""
     aa = fund.get("asset_allocation", {})
     gl = aa.get("global", {})
+    mca_fund = fund.get("market_cap_analysis", {}).get("fund", {})
 
     # Morningstar unified docs commonly carry globalAllocationMap.
     if not gl and isinstance(aa.get("globalAllocationMap"), dict):
@@ -682,28 +992,45 @@ def _extract_analytics_row(fund: dict) -> Optional[dict]:
             "other": gm.get("assetAllocOther"),
         }
 
-    if not gl:
-        return None
-
     return {
         "isin_map":       _safe_str(isin, 100),
         "scheme_code":    scheme_code,
-        "portfolio_date": _safe_str(aa.get("portfolio_date") or aa.get("portfolioDate") or aa.get("portfolioDateGlobal"), 510),
-        "equity":         _safe_float(_nested_net(gl, "equity")),
-        "fixed_income":   _safe_float(_nested_net(gl, "fixed_income")),
-        "bond":           _safe_float(_nested_net(gl, "bond")),
-        "cash":           _safe_float(_nested_net(gl, "cash")),
-        "convertible":    _safe_float(_nested_net(gl, "convertible")),
-        "preferred":      _safe_float(_nested_net(gl, "preferred")),
-        "other":          _safe_float(_nested_net(gl, "other")),
+        "portfolio_date": _safe_str(
+            aa.get("portfolio_date")
+            or aa.get("portfolioDate")
+            or aa.get("portfolioDateGlobal")
+            or fund.get("market_cap_analysis", {}).get("portfolioDate")
+            or mca_fund.get("portfolioDate"),
+            510,
+        ),
+        "equity":         _safe_float(_nested_net(gl, "equity")) if gl else None,
+        "fixed_income":   _safe_float(_nested_net(gl, "fixed_income")) if gl else None,
+        "bond":           _safe_float(_nested_net(gl, "bond")) if gl else None,
+        "cash":           _safe_float(_nested_net(gl, "cash")) if gl else None,
+        "convertible":    _safe_float(_nested_net(gl, "convertible")) if gl else None,
+        "preferred":      _safe_float(_nested_net(gl, "preferred")) if gl else None,
+        "other":          _safe_float(_nested_net(gl, "other")) if gl else None,
+        "giant":          _safe_float(mca_fund.get("giant")),
+        "large":          _safe_float(mca_fund.get("large")),
+        "medium":         _safe_float(mca_fund.get("medium")),
+        "small":          _safe_float(mca_fund.get("small")),
+        "micro":          _safe_float(mca_fund.get("micro")),
     }
 
 
 def _nested_net(gl: dict, key: str):
-    """Get the 'net' value from a nested dict like gl['equity']['net']."""
+    """Get net value from allocation node.
+
+    Supports both shapes:
+      1) {'net': 12.3}
+      2) {'netAllocation': '12.3'}
+    """
     v = gl.get(key)
     if isinstance(v, dict):
-        return v.get("net")
+        if v.get("net") is not None:
+            return v.get("net")
+        if v.get("netAllocation") is not None:
+            return v.get("netAllocation")
     return v
 
 
@@ -712,12 +1039,29 @@ def _nested_net(gl: dict, key: str):
 # ──────────────────────────────────────────────────────────
 
 def _insert_row(cur, table: str, row: dict):
-    """Generic INSERT with parameterised query."""
+    """Generic INSERT with parameterised query and detailed diagnostics."""
     cols = list(row.keys())
     placeholders = ", ".join(["?"] * len(cols))
     col_names = ", ".join([f"[{c}]" for c in cols])
     sql = f"INSERT INTO {table} ({col_names}) VALUES ({placeholders})"
-    cur.execute(sql, list(row.values()))
+    values = list(row.values())
+
+    try:
+        cur.execute(sql, values)
+    except Exception as exc:
+        none_cols = [k for k, v in row.items() if v is None]
+        empty_str_cols = [k for k, v in row.items() if isinstance(v, str) and not v.strip()]
+        type_map = {k: type(v).__name__ for k, v in row.items()}
+        logger.error(
+            "SQL row bind failed | table=%s | cols=%d | none_cols=%s | empty_cols=%s | types=%s | err=%s",
+            table,
+            len(cols),
+            none_cols,
+            empty_str_cols,
+            type_map,
+            exc,
+        )
+        raise
 
 
 def _delete_existing(cur, table: str, key_col: str, key_val: str):
@@ -725,67 +1069,70 @@ def _delete_existing(cur, table: str, key_col: str, key_val: str):
     cur.execute(f"DELETE FROM {table} WHERE [{key_col}] = ?", [key_val])
 
 
-def push_fund_to_sql(fund: dict) -> dict:
-    """
-    Push one merged fund dict to all 5 v2 tables.
-    Returns stats dict: {"basic": 1, "risk": N, "sector": N, "security": N, "analytics": 1}
-    """
-    conn = get_connection()
+def _push_fund_to_target(conn: pyodbc.Connection, fund: dict) -> dict:
+    """Push one merged fund dict to all 5 tables for a single SQL target."""
     cur = conn.cursor()
     now = _now_offset()
 
     fi = fund.get("fund_identifier", {})
     isin = fi.get("isin") or fund.get("_id", "")
     scheme_code = _safe_str(fi.get("cmots_scheme_code"), 510) or ""
-    use_scheme_code_key = bool(scheme_code)
 
     stats = {"basic": 0, "risk": 0, "sector": 0, "security": 0, "analytics": 0}
 
+    stage = "init"
     try:
-        # ── 1. Basic details (upsert by isin_map) ──
-        _delete_existing(cur, "tbl_scheme_basic_details_v2", "isin_map", isin)
+        # ── 1. Basic details (search by ISIN then refill) ──
+        stage = "basic:delete"
+        _delete_existing(cur, TABLE_BASIC, "isin_map", isin)
+        stage = "basic:extract"
         row = _extract_basic_details(fund)
-        _insert_row(cur, "tbl_scheme_basic_details_v2", row)
+        stage = "basic:insert"
+        _insert_row(cur, TABLE_BASIC, row)
         stats["basic"] = 1
 
-        # ── 2. Risk metrics (upsert per fund; fallback to isin_map when scheme_code missing) ──
-        if use_scheme_code_key:
-            _delete_existing(cur, "tbl_scheme_level_risk_v2", "scheme_code", scheme_code)
-        else:
-            _delete_existing(cur, "tbl_scheme_level_risk_v2", "isin_map", isin)
+        # ── 2. Risk metrics (search by ISIN then refill) ──
+        stage = "risk:delete"
+        _delete_existing(cur, TABLE_RISK, "isin_map", isin)
+        stage = "risk:extract"
         risk_rows = _extract_risk_rows(fund)
-        for r in risk_rows:
+        for i, r in enumerate(risk_rows, 1):
             r["from_date"] = r.get("from_date") or now
-            _insert_row(cur, "tbl_scheme_level_risk_v2", r)
+            stage = f"risk:insert:{i}/{len(risk_rows)}"
+            _insert_row(cur, TABLE_RISK, r)
         stats["risk"] = len(risk_rows)
 
-        # ── 3. Sector holdings (upsert per fund; fallback to isin_map when scheme_code missing) ──
-        if use_scheme_code_key:
-            _delete_existing(cur, "tbl_scheme_sector_holding_v2", "scheme_code", scheme_code)
-        else:
-            _delete_existing(cur, "tbl_scheme_sector_holding_v2", "isin_map", isin)
+        # ── 3. Sector holdings (search by ISIN then refill) ──
+        stage = "sector:delete"
+        _delete_existing(cur, TABLE_SECTOR, "isin_map", isin)
+        stage = "sector:extract"
         sector_rows = _extract_sector_rows(fund)
-        for r in sector_rows:
-            _insert_row(cur, "tbl_scheme_sector_holding_v2", r)
+        for i, r in enumerate(sector_rows, 1):
+            stage = f"sector:insert:{i}/{len(sector_rows)}"
+            _insert_row(cur, TABLE_SECTOR, r)
         stats["sector"] = len(sector_rows)
 
-        # ── 4. Security holdings (upsert per fund; fallback to isin_map when scheme_code missing) ──
-        if use_scheme_code_key:
-            _delete_existing(cur, "tbl_scheme_security_holding_v2", "scheme_code", scheme_code)
-        else:
-            _delete_existing(cur, "tbl_scheme_security_holding_v2", "isin_map", isin)
+        # ── 4. Security holdings (search by ISIN then refill) ──
+        stage = "security:delete"
+        _delete_existing(cur, TABLE_SECURITY, "isin_map", isin)
+        stage = "security:extract"
         security_rows = _extract_security_rows(fund)
-        for r in security_rows:
-            _insert_row(cur, "tbl_scheme_security_holding_v2", r)
+        for i, r in enumerate(security_rows, 1):
+            stage = f"security:insert:{i}/{len(security_rows)}"
+            _insert_row(cur, TABLE_SECURITY, r)
         stats["security"] = len(security_rows)
 
-        # ── 5. Analytics / asset allocation (upsert by isin_map) ──
-        _delete_existing(cur, "tbl_mf_scheme_analytics_v2", "isin_map", isin)
+        # ── 5. Analytics / asset allocation (search by ISIN then refill) ──
+        stage = "analytics:delete"
+        _delete_existing(cur, TABLE_ANALYTICS, "isin_map", isin)
+        stage = "analytics:extract"
         analytics = _extract_analytics_row(fund)
         if analytics:
-            _insert_row(cur, "tbl_mf_scheme_analytics_v2", analytics)
+            stage = "analytics:insert"
+            _insert_row(cur, TABLE_ANALYTICS, analytics)
             stats["analytics"] = 1
 
+        stage = "commit"
         conn.commit()
         logger.info(
             "SQL OK %s -> basic=%d risk=%d sector=%d security=%d analytics=%d",
@@ -795,15 +1142,52 @@ def push_fund_to_sql(fund: dict) -> dict:
 
     except Exception as exc:
         conn.rollback()
-        logger.error("SQL INSERT failed for %s: %s", isin, exc)
+        logger.error(
+            "SQL INSERT failed | isin=%s | scheme_code=%s | stage=%s | err=%s",
+            isin,
+            scheme_code,
+            stage,
+            exc,
+        )
         raise
 
     return stats
 
 
+def push_fund_to_sql(fund: dict) -> dict:
+    """
+    Push one merged fund dict to both SQL targets in order:
+      1) primary
+      2) secondary
+
+    Returns aggregate stats across targets.
+    """
+    fi = fund.get("fund_identifier", {})
+    isin = fi.get("isin") or fund.get("_id", "")
+
+    totals = {"basic": 0, "risk": 0, "sector": 0, "security": 0, "analytics": 0}
+    for target in _sql_targets():
+        conn = get_connection(target)
+        stats = _push_fund_to_target(conn, fund)
+        logger.info(
+            "SQL OK on %s@%s for %s -> basic=%d risk=%d sector=%d security=%d analytics=%d",
+            target.get("db"),
+            target.get("host"),
+            isin,
+            stats["basic"],
+            stats["risk"],
+            stats["sector"],
+            stats["security"],
+            stats["analytics"],
+        )
+        for k in totals:
+            totals[k] += stats.get(k, 0)
+    return totals
+
+
 def push_all_merged_funds(merged_dir: Optional[Path] = None) -> dict:
     """
-    Read every JSON from data/merged/ and push into SQL v2 tables.
+    Read every JSON from data/merged/ and push into SQL tables.
     Returns aggregate stats.
     """
     if merged_dir is None:
