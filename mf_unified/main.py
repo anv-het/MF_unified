@@ -89,6 +89,8 @@ Examples:
                         help="Disable live SQL push during merged pipeline run")
     merged.add_argument("--refresh-lists", action="store_true",
                         help="Force re-fetch fund lists from API/CSV instead of using cached JSON")
+    merged.add_argument("--full-refresh", action="store_true",
+                        help="Force reprocessing ALL funds (ignore already-merged state in data/merged/)")
     merged.add_argument("--schedule", action="store_true",
                         help="Run the twice-monthly scheduler loop instead of a one-shot scrape")
 
@@ -129,9 +131,13 @@ Examples:
 
     # -- Common --
     parser.add_argument("--start", type=int, default=None,
-                        help="Start fund index")
+                        help="Start fund index (for merged pipeline or MS-only when --ms-only flag used)")
     parser.add_argument("--end", type=int, default=None,
-                        help="End fund index")
+                        help="End fund index (for merged pipeline or MS-only when --ms-only flag used)")
+    parser.add_argument("--ms-only-start", type=int, default=None,
+                        help="Start MS-only fund index (during merged pipeline's MS-only stage)")
+    parser.add_argument("--ms-only-end", type=int, default=None,
+                        help="End MS-only fund index (during merged pipeline's MS-only stage)")
     parser.add_argument("--limit", type=int, default=0,
                         help="Limit number of funds (0=all)")
     parser.add_argument("--list-only", action="store_true",
@@ -482,6 +488,7 @@ def _run_merged_all(dhan_session, ms_session, args):
         end=end_idx,
         skip_ms_only=args.skip_ms_only,
         refresh_lists=getattr(args, 'refresh_lists', False),
+        full_refresh=getattr(args, 'full_refresh', False),
         push_sql=getattr(args, 'push_sql_live', False),
     )
 
@@ -499,7 +506,22 @@ def _run_ms_only(ms_session, args):
         end=end_idx,
         push_sql=getattr(args, 'push_sql_live', False),
         refresh_lists=getattr(args, 'refresh_lists', False),
+        full_refresh=getattr(args, 'full_refresh', False),
     )
+
+
+def _get_ms_only_range(args):
+    """
+    Get the start/end indices for MS-only funds within merged pipeline.
+    Returns (start, end) tuple.
+    
+    Precedence:
+      1. If --ms-only-start/--ms-only-end are set, use those (MS-only specific range)
+      2. Otherwise, start from 0, end from config or None
+    """
+    ms_only_start = getattr(args, 'ms_only_start', None) or 0
+    ms_only_end = getattr(args, 'ms_only_end', None)
+    return ms_only_start, ms_only_end
 
 
 def _merged_summary(stats, elapsed):
@@ -591,6 +613,12 @@ def main():
             check_interval_minutes=args.check_interval,
             dry_run=args.dry_run,
             force_run=args.force_run,
+            full_refresh=getattr(args, 'full_refresh', False),
+            start=args.start,
+            end=args.end,
+            skip_ms_only=getattr(args, 'skip_ms_only', False),
+            ms_only_start=getattr(args, 'ms_only_start', None),
+            ms_only_end=getattr(args, 'ms_only_end', None),
             start_health_server=False,
         )
         return

@@ -14,6 +14,18 @@ logger = logging.getLogger(__name__)
 
 # Token manager is imported lazily to avoid circular dependency
 _token_manager = None
+_last_auth_failed = False
+# Defensive sentinel: if a stray standalone `s` line gets introduced during merge,
+# module import won't crash with NameError.
+s = None
+
+
+def consume_auth_failure_flag() -> bool:
+    """Return and clear the module-level auth-failure marker."""
+    global _last_auth_failed
+    failed = _last_auth_failed
+    _last_auth_failed = False
+    return failed
 
 
 def _get_token_manager():
@@ -87,6 +99,8 @@ def ms_make_request(
     x_requested_with: Optional[dict] = None,
 ) -> Optional[dict]:
     """Make a GET request with retry logic for Morningstar API."""
+    global _last_auth_failed
+
     headers = {}
     if x_requested_with:
         headers["x-requested-with"] = json.dumps(x_requested_with)
@@ -132,9 +146,11 @@ def ms_make_request(
                         continue
                     else:
                         logger.error("Auto-refresh failed")
+                        _last_auth_failed = True
                         return None
                 else:
                     logger.error("Token expired. Enable MS_AUTO_REFRESH_TOKEN=true or update MS_API_BEARER_TOKEN.")
+                    _last_auth_failed = True
                     return None
 
             if resp.status_code == 429:

@@ -378,7 +378,15 @@ def _days_until_next_window(now: datetime) -> int:
 # Scraper execution
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _run_scraper(dry_run: bool = False) -> dict:
+def _run_scraper(
+    dry_run: bool = False,
+    full_refresh: bool = False,
+    start: int = None,
+    end: int = None,
+    skip_ms_only: bool = False,
+    ms_only_start: int = None,
+    ms_only_end: int = None,
+) -> dict:
     """
     Launch `python main.py` as a subprocess inside the mf_unified directory.
     Returns run details including success flag and per-fund pass/fail info.
@@ -386,8 +394,22 @@ def _run_scraper(dry_run: bool = False) -> dict:
     started_at = datetime.now()
     before_funds = _snapshot_processed_funds()
 
+    cmd = [sys.executable, "main.py", "--no-health-server"]
+    if full_refresh:
+        cmd.append("--full-refresh")
+    if skip_ms_only:
+        cmd.append("--skip-ms-only")
+    if start is not None:
+        cmd.extend(["--start", str(start)])
+    if end is not None:
+        cmd.extend(["--end", str(end)])
+    if ms_only_start is not None:
+        cmd.extend(["--ms-only-start", str(ms_only_start)])
+    if ms_only_end is not None:
+        cmd.extend(["--ms-only-end", str(ms_only_end)])
+
     if dry_run:
-        logger.info("[DRY-RUN] Would execute: python main.py  (skipped)")
+        logger.info("[DRY-RUN] Would execute: %s (skipped)", " ".join(cmd[1:]))
         return {
             "success": True,
             "returncode": 0,
@@ -398,13 +420,14 @@ def _run_scraper(dry_run: bool = False) -> dict:
             "summary_path": None,
         }
 
+    mode_label = "FULL-REFRESH" if full_refresh else "RESUME"
     logger.info("=" * 60)
-    logger.info("  Launching scraper: python main.py")
+    logger.info("  Launching scraper (%s mode): %s", mode_label, " ".join(cmd[1:]))
     logger.info("=" * 60)
 
     try:
         result = subprocess.run(
-            [sys.executable, "main.py", "--no-health-server"],
+            cmd,
             cwd=str(BASE_DIR),
             check=False,           # we handle return code ourselves
         )
@@ -463,6 +486,12 @@ def _run_scraper(dry_run: bool = False) -> dict:
 def run_scheduler(check_interval_minutes: int = DEFAULT_CHECK_INTERVAL_MINUTES,
                   dry_run: bool = False,
                   force_run: bool = False,
+                  full_refresh: bool = False,
+                  start: int = None,
+                  end: int = None,
+                  skip_ms_only: bool = False,
+                  ms_only_start: int = None,
+                  ms_only_end: int = None,
                   start_health_server: bool = True) -> None:
     """
     Infinite loop that wakes up every `check_interval_minutes` minutes and
@@ -475,6 +504,9 @@ def run_scheduler(check_interval_minutes: int = DEFAULT_CHECK_INTERVAL_MINUTES,
                            for i, w in enumerate(WINDOWS)))
     logger.info("  Interval : every %d minute(s)", check_interval_minutes)
     logger.info("  Dry-run  : %s", dry_run)
+    logger.info("  Mode     : %s", "full-refresh" if full_refresh else "resume")
+    logger.info("  Range    : start=%s end=%s", start, end)
+    logger.info("  MS-only  : %s", "skip" if skip_ms_only else "include")
     logger.info("  State    : %s", STATE_FILE)
     logger.info("=" * 60)
 
@@ -495,7 +527,15 @@ def run_scheduler(check_interval_minutes: int = DEFAULT_CHECK_INTERVAL_MINUTES,
         state = _load_state()
         meta = _get_scheduler_meta(state)
         meta["total_trigger_count"] = int(meta.get("total_trigger_count") or 0) + 1
-        run_info = _run_scraper(dry_run=dry_run)
+        run_info = _run_scraper(
+            dry_run=dry_run,
+            full_refresh=full_refresh,
+            start=start,
+            end=end,
+            skip_ms_only=skip_ms_only,
+            ms_only_start=ms_only_start,
+            ms_only_end=ms_only_end,
+        )
         passed_now = run_info.get("passed_funds", []) or []
         failed_now = run_info.get("failed_funds", []) or []
         success = bool(run_info.get("success"))
@@ -556,7 +596,15 @@ def run_scheduler(check_interval_minutes: int = DEFAULT_CHECK_INTERVAL_MINUTES,
                     meta["total_trigger_count"] = int(meta.get("total_trigger_count") or 0) + 1
                     _save_state(state)
 
-                    run_info = _run_scraper(dry_run=dry_run)
+                    run_info = _run_scraper(
+                        dry_run=dry_run,
+                        full_refresh=full_refresh,
+                        start=start,
+                        end=end,
+                        skip_ms_only=skip_ms_only,
+                        ms_only_start=ms_only_start,
+                        ms_only_end=ms_only_end,
+                    )
                     passed_now = run_info.get("passed_funds", []) or []
                     failed_now = run_info.get("failed_funds", []) or []
                     success = bool(run_info.get("success"))
@@ -681,6 +729,30 @@ Examples:
         "--force-run", action="store_true",
         help="Ignore window dates and run the scraper right now, then exit",
     )
+    parser.add_argument(
+        "--full-refresh", action="store_true",
+        help="Run scheduler-triggered scraping in full-refresh mode (default is resume mode)",
+    )
+    parser.add_argument(
+        "--start", type=int, default=None,
+        help="Start fund index passed to main.py in schedule mode (0-based)",
+    )
+    parser.add_argument(
+        "--end", type=int, default=None,
+        help="End fund index passed to main.py in schedule mode (0-based, exclusive)",
+    )
+    parser.add_argument(
+        "--skip-ms-only", action="store_true",
+        help="Pass --skip-ms-only to main.py when scheduler triggers a run",
+    )
+    parser.add_argument(
+        "--ms-only-start", type=int, default=None,
+        help="MS-only fund start index passed to main.py in schedule mode (0-based)",
+    )
+    parser.add_argument(
+        "--ms-only-end", type=int, default=None,
+        help="MS-only fund end index passed to main.py in schedule mode (0-based, exclusive)",
+    )
     return parser.parse_args()
 
 
@@ -691,6 +763,12 @@ if __name__ == "__main__":
             check_interval_minutes=args.check_interval,
             dry_run=args.dry_run,
             force_run=args.force_run,
+            full_refresh=args.full_refresh,
+            start=args.start,
+            end=args.end,
+            skip_ms_only=args.skip_ms_only,
+            ms_only_start=args.ms_only_start,
+            ms_only_end=args.ms_only_end,
         )
     except KeyboardInterrupt:
         logger.info("Scheduler stopped by user (KeyboardInterrupt).  Bye.")

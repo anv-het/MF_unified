@@ -9,11 +9,13 @@ record per fund.
 """
 
 from typing import List, Dict, Any, Optional
+from datetime import datetime
+from pathlib import Path
 from config.settings import (
     START_INDEX, END_INDEX, PRIMARY_SOURCE,
     FALLBACK_ENABLED, FALLBACK_THRESHOLD,
 )
-from services.json_saver import save_fund_detail, save_merged_fund
+from services.json_saver import save_fund_detail, save_merged_fund, set_session_merged_folder
 from services.unified_transformer import UnifiedFundTransformer
 from services.unified_merger import UnifiedFundMerger
 from services.mongo_service import upsert_fund, upsert_merged_fund
@@ -25,6 +27,45 @@ logger = get_logger("fund_processor")
 # Shared transformer & merger instances
 _transformer = UnifiedFundTransformer()
 _merger = UnifiedFundMerger()
+
+
+class MorningstarAuthExpired(Exception):
+    """Raised when Morningstar token refresh fails and session must be recreated."""
+
+
+def _fetch_with_ms_session_recreate(
+    ms_session,
+    fetch_fn,
+    *args,
+    **kwargs,
+):
+    """
+    Fetch via Morningstar and, if auth refresh fails, recreate session once and retry.
+
+    Returns (result, potentially_updated_session).
+    """
+    from api.morningstar.session_manager import consume_auth_failure_flag, create_ms_session
+
+    # Clear stale marker from a previous call before starting this fetch.
+    consume_auth_failure_flag()
+
+    try:
+        result = fetch_fn(ms_session, *args, **kwargs)
+    except MorningstarAuthExpired:
+        result = None
+    if consume_auth_failure_flag():
+        logger.warning("Morningstar auth refresh failed; recreating session and retrying once")
+        try:
+            ms_session = create_ms_session()
+            result = fetch_fn(ms_session, *args, **kwargs)
+            if consume_auth_failure_flag():
+                raise MorningstarAuthExpired("Morningstar token refresh failed after session recreate")
+        except MorningstarAuthExpired:
+            raise
+        except Exception as exc:
+            raise MorningstarAuthExpired(f"Could not recreate Morningstar session: {exc}") from exc
+
+    return result, ms_session
 
 
 # ─────────────────────────────────────────────────────────
@@ -101,7 +142,7 @@ def _process_fund_morningstar(ms_session, fund_info: Dict[str, str]) -> Optional
         logger.warning(f"Skipping — no fund_code for {fund_info.get('fund_name', '?')}")
         return None
 
-    return fetch_fund_data(
+    data = fetch_fund_data(
         session=ms_session,
         sec_id=fund_code,
         fund_name=fund_info.get("fund_name", ""),
@@ -112,6 +153,8 @@ def _process_fund_morningstar(ms_session, fund_info: Dict[str, str]) -> Optional
         latest_nav=fund_info.get("latest_nav", ""),
         nav_date=fund_info.get("nav_date", ""),
     )
+
+    return data
 
 
 # ─────────────────────────────────────────────────────────
@@ -477,7 +520,7 @@ def _find_ms_fund_by_name(dhan_name: str) -> Optional[Dict]:
 def _fetch_ms_fund_data(ms_session, fund: Dict) -> Optional[Dict[str, Any]]:
     """Call Morningstar fetch_fund_data for a given MS fund dict."""
     from api.morningstar.caller import fetch_fund_data
-    return fetch_fund_data(
+    data = fetch_fund_data(
         session=ms_session,
         sec_id=fund.get("fund_code", ""),
         fund_name=fund.get("fund_name", ""),
@@ -489,6 +532,8 @@ def _fetch_ms_fund_data(ms_session, fund: Dict) -> Optional[Dict[str, Any]]:
         nav_date=fund.get("nav_date", ""),
     )
 
+    return data
+
 
 # Persistent ISIN → sec_id cache
 _isin_secid_map: Optional[Dict[str, str]] = None
@@ -496,7 +541,7 @@ _isin_secid_map: Optional[Dict[str, str]] = None
 
 def _load_already_merged_keys() -> set:
     """
-    Collect identifiers already present in data/merged/.
+    Collect identifiers already present in data/merged/ (from ALL dated folders and root).
 
     Returns a set containing any discovered values from:
     - _id
@@ -505,7 +550,6 @@ def _load_already_merged_keys() -> set:
     - fund_identifier.fund_code
     """
     import json
-    from pathlib import Path
 
     merged_dir = Path("data") / "merged"
     already_done: set = set()
@@ -513,25 +557,39 @@ def _load_already_merged_keys() -> set:
     if not merged_dir.exists():
         return already_done
 
-    for jf in merged_dir.glob("*.json"):
-        try:
-            with open(jf, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-
-            fund_id = data.get("fund_identifier", {})
-            for key in (
-                data.get("_id", ""),
-                fund_id.get("isin", ""),
-                fund_id.get("sec_id", ""),
-                fund_id.get("fund_code", ""),
-            ):
-                value = (key or "").strip()
-                if value:
-                    already_done.add(value)
-        except Exception:
-            continue
+    # Search in root merged_dir and all dated subdirectories
+    if merged_dir.is_dir():
+        for item in merged_dir.iterdir():
+            if item.is_dir():
+                # Dated subfolder - search recursively
+                for jf in item.glob("*.json"):
+                    _load_fund_identifiers_from_file(jf, already_done)
+            elif item.suffix == ".json":
+                # Root level JSON
+                _load_fund_identifiers_from_file(item, already_done)
 
     return already_done
+
+
+def _load_fund_identifiers_from_file(filepath: Path, already_done: set) -> None:
+    """Load identifiers from a single JSON file into the set."""
+    import json
+    try:
+        with open(filepath, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+
+        fund_id = data.get("fund_identifier", {})
+        for key in (
+            data.get("_id", ""),
+            fund_id.get("isin", ""),
+            fund_id.get("sec_id", ""),
+            fund_id.get("fund_code", ""),
+        ):
+            value = (key or "").strip()
+            if value:
+                already_done.add(value)
+    except Exception:
+        pass
 
 
 def _fetch_morningstar_by_isin(
@@ -616,6 +674,10 @@ def process_merged_single_fund(
     logger.info(f"  MERGED SINGLE FUND — ISIN: {isin_code}")
     logger.info(f"{'═' * 60}")
 
+    # Initialize session merged folder with current date
+    session_folder = set_session_merged_folder()
+    logger.info(f"Processing session folder: {session_folder}")
+
     if push_sql:
         try:
             from services.mssql_service import ensure_tables
@@ -654,9 +716,16 @@ def process_merged_single_fund(
             )
     try:
         if ms_session:
-            ms_raw = _fetch_morningstar_by_isin(ms_session, isin_code, dhan_name)
+            ms_raw, ms_session = _fetch_with_ms_session_recreate(
+                ms_session,
+                _fetch_morningstar_by_isin,
+                isin_code,
+                dhan_name,
+            )
             if ms_raw:
                 logger.info(f"  Morningstar data ✓")
+    except MorningstarAuthExpired as exc:
+        logger.warning(f"  Morningstar auth recovery failed: {exc}")
     except Exception as exc:
         logger.warning(f"  Morningstar fetch failed: {exc}")
 
@@ -705,7 +774,10 @@ def process_merged_all_funds(
     end: int = None,
     skip_ms_only: bool = False,
     refresh_lists: bool = False,
+    full_refresh: bool = False,
     push_sql: bool = False,
+    ms_only_start: int = None,
+    ms_only_end: int = None,
 ) -> Dict[str, Any]:
     """
     Full merged pipeline:
@@ -717,6 +789,8 @@ def process_merged_all_funds(
          c. Transform both → merge → save
       4. Process remaining Morningstar-only funds (unless skip_ms_only)
 
+    When full_refresh=True, reprocesses ALL funds (ignores already-merged state).
+
     Returns a summary stats dict.
     """
     from api.dhan.fund_list_api import fetch_all_funds, extract_fund_identifiers
@@ -725,6 +799,13 @@ def process_merged_all_funds(
     logger.info("═" * 60)
     logger.info("  MERGED PIPELINE — Starting")
     logger.info("═" * 60)
+    logger.info("  STAGE 1/2: Dhan + Morningstar (Merged)")
+    logger.info("  STAGE 2/2: Morningstar-only (remaining)")
+    logger.info("═" * 60)
+
+    # Initialize session merged folder with current date
+    session_folder = set_session_merged_folder()
+    logger.info(f"Processing session folder: {session_folder}")
 
     if push_sql:
         try:
@@ -744,9 +825,13 @@ def process_merged_all_funds(
         "failed_funds": [],
     }
 
-    # Resume support: always skip funds already present in data/merged.
-    already_done = _load_already_merged_keys()
-    logger.info(f"Resume checkpoint: {len(already_done)} existing merged identifiers")
+    # Resume support: skip funds already present in data/merged (unless full_refresh)
+    if full_refresh:
+        already_done = set()
+        logger.info("Full refresh mode: reprocessing ALL funds (ignoring already-merged state)")
+    else:
+        already_done = _load_already_merged_keys()
+        logger.info(f"Resume checkpoint: {len(already_done)} existing merged identifiers")
 
     # ── 1. Fetch FULL Dhan fund list (incremental — append-only) ──
     from services.fund_list_store import sync_dhan_fund_list, load_dhan_fund_list
@@ -792,6 +877,9 @@ def process_merged_all_funds(
     total = len(subset)
 
     logger.info(f"Step 3/4: Processing {total} Dhan funds [{start_idx}:{end_idx}] …")
+    logger.info("────────────────────────────────────────────────────")
+    logger.info("🔵 STAGE 1: Dhan + Morningstar (MERGED)")
+    logger.info("────────────────────────────────────────────────────")
 
     for idx, fund_id in enumerate(subset):
         isin = fund_id.get("isin_code", "")
@@ -826,8 +914,11 @@ def process_merged_all_funds(
                         or name
                     )
             if ms_session and (isin or dhan_scheme):
-                ms_raw = _fetch_morningstar_by_isin(
-                    ms_session, isin, dhan_scheme or name
+                ms_raw, ms_session = _fetch_with_ms_session_recreate(
+                    ms_session,
+                    _fetch_morningstar_by_isin,
+                    isin,
+                    dhan_scheme or name,
                 )
                 if ms_raw:
                     code = ms_raw.get("_ms_fund_code",
@@ -893,23 +984,38 @@ def process_merged_all_funds(
 
     # ── 4. Process Morningstar-only funds ──
     if ms_session and not skip_ms_only:
+        logger.info("\n" * 2)
+        logger.info("════════════════════════════════════════════════════")
+        logger.info("🟢 STAGE 2: Morningstar-only (REMAINING MS FUNDS)")
+        logger.info("════════════════════════════════════════════════════")
+        
         remaining = [
             f for f in ms_funds
             if f.get("fund_code", "") not in ms_used_codes
             and f.get("fund_code", "") not in already_done
             and f.get("isin", "") not in already_done
         ]
+        
+        # Apply MS-only range if specified
+        ms_only_start_idx = ms_only_start if ms_only_start is not None else 0
+        ms_only_end_idx = ms_only_end if ms_only_end is not None else len(remaining)
+        ms_only_subset = remaining[max(0, ms_only_start_idx):min(ms_only_end_idx, len(remaining))]
+        
         logger.info(
-            f"Step 4/4: Processing {len(remaining)} "
-            f"Morningstar-only funds …"
+            f"Step 4/4: Processing [{ms_only_start_idx}:{ms_only_end_idx}] → {len(ms_only_subset)} "
+            f"of {len(remaining)} Morningstar-only funds …"
         )
 
-        for idx, ms_fund in enumerate(remaining):
+        for idx, ms_fund in enumerate(ms_only_subset):
             fund_code = ms_fund.get("fund_code", "")
             fund_name = ms_fund.get("fund_name", "")
 
             try:
-                ms_raw = _process_fund_morningstar(ms_session, ms_fund)
+                ms_raw, ms_session = _fetch_with_ms_session_recreate(
+                    ms_session,
+                    _process_fund_morningstar,
+                    ms_fund,
+                )
                 if ms_raw:
                     m_uni = _transformer.transform_morningstar(ms_raw)
                     merged = _merger.merge(None, m_uni)
@@ -942,10 +1048,18 @@ def process_merged_all_funds(
                         "data_quality", {}
                     ).get("completeness_score", 0)
                     logger.info(
-                        f"    ✓ [MS-only {idx + 1}] "
+                        f"    ✓ [MS-only {ms_only_start_idx + idx + 1}] "
                         f"{fund_name} — {score:.1f}%"
                     )
 
+            except MorningstarAuthExpired as exc:
+                stats["failed"] += 1
+                stats["failed_funds"].append({
+                    "index": f"ms_{idx}",
+                    "name": fund_name,
+                    "reason": str(exc),
+                })
+                logger.error(f"    ✗ [MS-only] {fund_name} — auth recovery failed: {exc}")
             except Exception as exc:
                 stats["failed"] += 1
                 stats["failed_funds"].append({
@@ -981,17 +1095,24 @@ def process_ms_only_funds(
     end: int = None,
     push_sql: bool = False,
     refresh_lists: bool = False,
+    full_refresh: bool = False,
 ) -> Dict[str, Any]:
     """
     Process ONLY the Morningstar-only funds (skip Dhan entirely).
     Useful for processing the ~12,000 MS funds not in Dhan.
-    Skips funds whose sec_id/ISIN already exists in data/merged/.
+    Skips funds whose sec_id/ISIN already exists in data/merged/ (unless full_refresh).
+
+    When full_refresh=True, reprocesses ALL MS-only funds (ignores already-merged state).
 
     Returns a summary stats dict.
     """
     logger.info("═" * 60)
     logger.info("  MS-ONLY PIPELINE — Starting")
     logger.info("═" * 60)
+
+    # Initialize session merged folder with current date
+    session_folder = set_session_merged_folder()
+    logger.info(f"Processing session folder: {session_folder}")
 
     stats = {"total": 0, "success": 0, "skipped": 0, "failed": 0, "failed_funds": []}
 
@@ -1002,17 +1123,22 @@ def process_ms_only_funds(
         return stats
     logger.info(f"Loaded {len(ms_funds)} Morningstar funds")
 
-    # Collect already-merged identifiers to skip
-    already_done = _load_already_merged_keys()
-    logger.info(f"Already merged: {len(already_done)} funds (will skip)")
+    # Collect already-merged identifiers to skip (unless full_refresh)
+    if full_refresh:
+        already_done = set()
+        remaining = ms_funds
+        logger.info("Full refresh mode: reprocessing ALL MS-only funds (ignoring already-merged state)")
+    else:
+        already_done = _load_already_merged_keys()
+        logger.info(f"Already merged: {len(already_done)} funds (will skip)")
 
-    # Filter to only unprocessed funds
-    remaining = [
-        f for f in ms_funds
-        if f.get("fund_code", "") not in already_done
-        and f.get("isin", "") not in already_done
-    ]
-    logger.info(f"Remaining to process: {len(remaining)} funds")
+        # Filter to only unprocessed funds
+        remaining = [
+            f for f in ms_funds
+            if f.get("fund_code", "") not in already_done
+            and f.get("isin", "") not in already_done
+        ]
+        logger.info(f"Remaining to process: {len(remaining)} funds")
 
     # Apply start/end slice
     end_idx = end if end is not None else len(remaining)
@@ -1033,7 +1159,11 @@ def process_ms_only_funds(
         logger.info(f"  [{idx + 1}/{len(subset)}] {fund_name}")
 
         try:
-            ms_raw = _process_fund_morningstar(ms_session, ms_fund)
+            ms_raw, ms_session = _fetch_with_ms_session_recreate(
+                ms_session,
+                _process_fund_morningstar,
+                ms_fund,
+            )
             if ms_raw:
                 m_uni = _transformer.transform_morningstar(ms_raw)
                 merged = _merger.merge(None, m_uni)
@@ -1068,6 +1198,10 @@ def process_ms_only_funds(
                 stats["skipped"] += 1
                 logger.warning(f"    ✗ No data returned")
 
+        except MorningstarAuthExpired as exc:
+            stats["failed"] += 1
+            stats["failed_funds"].append({"index": idx, "name": fund_name, "reason": str(exc)})
+            logger.error(f"    ✗ {fund_name} — auth recovery failed: {exc}")
         except Exception as exc:
             stats["failed"] += 1
             stats["failed_funds"].append({"index": idx, "name": fund_name, "reason": str(exc)})

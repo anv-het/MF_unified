@@ -81,6 +81,8 @@ _AMC_CODE_MAP = {
 # ──────────────────────────────────────────────────────────
 
 _connections: Dict[str, pyodbc.Connection] = {}
+_table_identity_cache: Dict[str, bool] = {}
+_table_columns_cache: Dict[str, set] = {}
 
 
 def _str_env(key: str, default: str) -> str:
@@ -1034,12 +1036,69 @@ def _nested_net(gl: dict, key: str):
     return v
 
 
+def _table_has_identity_id(cur, table: str) -> bool:
+    """Return True when the target table's id column is an IDENTITY column."""
+    cur.execute("SELECT DB_NAME()")
+    db_name = cur.fetchone()[0]
+    cache_key = f"{db_name}|{table}"
+
+    cached = _table_identity_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    object_name = f"[dbo].[{table}]"
+    cur.execute("SELECT COLUMNPROPERTY(OBJECT_ID(?), 'id', 'IsIdentity')", [object_name])
+    value = cur.fetchone()
+    has_identity = bool(value and value[0] == 1)
+    _table_identity_cache[cache_key] = has_identity
+    return has_identity
+
+
+def _table_has_column(cur, table: str, column: str) -> bool:
+    """Return True when the target table contains a given column."""
+    cur.execute("SELECT DB_NAME()")
+    db_name = cur.fetchone()[0]
+    cache_key = f"{db_name}|{table}"
+
+    cached = _table_columns_cache.get(cache_key)
+    if cached is None:
+        cur.execute(
+            """
+            SELECT COLUMN_NAME
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = 'dbo'
+              AND TABLE_NAME = ?
+            """,
+            [table],
+        )
+        cached = {row[0] for row in cur.fetchall() if row and row[0]}
+        _table_columns_cache[cache_key] = cached
+    return column in cached
+
+
+def _next_table_id(cur, table: str) -> int:
+    """Generate the next id value for a non-IDENTITY table."""
+    cur.execute(f"SELECT ISNULL(MAX([id]), 0) + 1 FROM {table} WITH (UPDLOCK, HOLDLOCK)")
+    value = cur.fetchone()
+    return int(value[0]) if value and value[0] is not None else 1
+
+
 # ──────────────────────────────────────────────────────────
 # INSERT operations
 # ──────────────────────────────────────────────────────────
 
 def _insert_row(cur, table: str, row: dict):
     """Generic INSERT with parameterised query and detailed diagnostics."""
+    row = dict(row)
+    if "id" not in row and not _table_has_identity_id(cur, table):
+        row["id"] = _next_table_id(cur, table)
+
+    now = _now_offset()
+    if "createdAt" not in row and _table_has_column(cur, table, "createdAt"):
+        row["createdAt"] = now
+    if "updatedAt" not in row and _table_has_column(cur, table, "updatedAt"):
+        row["updatedAt"] = now
+
     cols = list(row.keys())
     placeholders = ", ".join(["?"] * len(cols))
     col_names = ", ".join([f"[{c}]" for c in cols])
@@ -1069,6 +1128,27 @@ def _delete_existing(cur, table: str, key_col: str, key_val: str):
     cur.execute(f"DELETE FROM {table} WHERE [{key_col}] = ?", [key_val])
 
 
+def _upsert_row_by_key(cur, table: str, key_col: str, key_val: str, row: dict):
+    """Update an existing row by key, otherwise insert a fresh row.
+
+    This keeps the table identity column intact for existing ISINs while still
+    supporting first-time inserts for new funds.
+    """
+    cur.execute(f"SELECT 1 FROM {table} WHERE [{key_col}] = ?", [key_val])
+    exists = cur.fetchone() is not None
+
+    cols = list(row.keys())
+    if exists:
+        update_cols = [col for col in cols if col != key_col]
+        set_clause = ", ".join([f"[{col}] = ?" for col in update_cols])
+        sql = f"UPDATE {table} SET {set_clause} WHERE [{key_col}] = ?"
+        values = [row[col] for col in update_cols] + [key_val]
+        cur.execute(sql, values)
+        return
+
+    _insert_row(cur, table, row)
+
+
 def _push_fund_to_target(conn: pyodbc.Connection, fund: dict) -> dict:
     """Push one merged fund dict to all 5 tables for a single SQL target."""
     cur = conn.cursor()
@@ -1082,13 +1162,11 @@ def _push_fund_to_target(conn: pyodbc.Connection, fund: dict) -> dict:
 
     stage = "init"
     try:
-        # ── 1. Basic details (search by ISIN then refill) ──
-        stage = "basic:delete"
-        _delete_existing(cur, TABLE_BASIC, "isin_map", isin)
+        # ── 1. Basic details (update by ISIN, insert if new) ──
         stage = "basic:extract"
         row = _extract_basic_details(fund)
-        stage = "basic:insert"
-        _insert_row(cur, TABLE_BASIC, row)
+        stage = "basic:upsert"
+        _upsert_row_by_key(cur, TABLE_BASIC, "isin_map", isin, row)
         stats["basic"] = 1
 
         # ── 2. Risk metrics (search by ISIN then refill) ──

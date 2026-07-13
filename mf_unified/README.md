@@ -56,6 +56,12 @@ python main.py --source dhan --no-fallback --use-cache --start 100 --end 200
 ```
 Skips pagination, uses existing `fund_identifiers.json`.
 
+### 4. Start Scheduler from main.py
+```bash
+python main.py --schedule
+```
+Runs the same twice-monthly scheduler loop from the main entry point and keeps health API available on port 8282.
+
 ---
 
 ## Configuration (.env)
