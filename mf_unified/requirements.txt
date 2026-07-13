@@ -4,3 +4,4 @@ python-dotenv>=1.0.0
 pymongo>=4.6.0
 selenium>=4.15.0
 pyodbc>=4.0.39
+psycopg2-binary>=2.9.9

@@ -680,10 +680,10 @@ def process_merged_single_fund(
 
     if push_sql:
         try:
-            from services.mssql_service import ensure_tables
+            from services.db_push_service import ensure_tables
             ensure_tables()
         except Exception as exc:
-            logger.warning(f"  SQL table setup failed: {exc}")
+            logger.warning(f"  relational table setup failed: {exc}")
 
     dhan_raw = None
     ms_raw = None
@@ -751,11 +751,11 @@ def process_merged_single_fund(
 
     if push_sql:
         try:
-            from services.mssql_service import push_fund_to_sql
-            sql_result = push_fund_to_sql(merged)
-            logger.info(f"    SQL push: {sql_result}")
+            from services.db_push_service import push_fund_to_databases
+            sql_result = push_fund_to_databases(merged)
+            logger.info(f"    DB push: {sql_result}")
         except Exception as exc:
-            logger.warning(f"    SQL push failed: {exc}")
+            logger.warning(f"    DB push failed: {exc}")
 
     score = merged.get("metadata", {}).get("data_quality", {}).get("completeness_score", 0)
     sources = merged.get("metadata", {}).get("data_sources", {})
@@ -809,10 +809,10 @@ def process_merged_all_funds(
 
     if push_sql:
         try:
-            from services.mssql_service import ensure_tables
+            from services.db_push_service import ensure_tables
             ensure_tables()
         except Exception as exc:
-            logger.warning(f"SQL table setup failed: {exc}")
+            logger.warning(f"Relational table setup failed: {exc}")
 
     stats = {
         "total_dhan": 0,
@@ -959,11 +959,11 @@ def process_merged_all_funds(
 
             if push_sql:
                 try:
-                    from services.mssql_service import push_fund_to_sql
-                    sql_result = push_fund_to_sql(merged)
-                    logger.info(f"    SQL: {sql_result}")
+                    from services.db_push_service import push_fund_to_databases
+                    sql_result = push_fund_to_databases(merged)
+                    logger.info(f"    DB: {sql_result}")
                 except Exception as exc:
-                    logger.warning(f"    SQL push failed: {exc}")
+                    logger.warning(f"    DB push failed: {exc}")
 
             score = merged.get("metadata", {}).get(
                 "data_quality", {}
@@ -1037,11 +1037,11 @@ def process_merged_all_funds(
 
                     if push_sql:
                         try:
-                            from services.mssql_service import push_fund_to_sql
-                            sql_result = push_fund_to_sql(merged)
-                            logger.info(f"    SQL: {sql_result}")
+                            from services.db_push_service import push_fund_to_databases
+                            sql_result = push_fund_to_databases(merged)
+                            logger.info(f"    DB: {sql_result}")
                         except Exception as exc:
-                            logger.warning(f"    SQL push failed: {exc}")
+                            logger.warning(f"    DB push failed: {exc}")
 
                     stats["ms_only"] += 1
                     score = merged.get("metadata", {}).get(
@@ -1148,10 +1148,10 @@ def process_ms_only_funds(
 
     if push_sql:
         try:
-            from services.mssql_service import ensure_tables
+            from services.db_push_service import ensure_tables
             ensure_tables()
         except Exception as exc:
-            logger.warning(f"SQL table setup failed: {exc}")
+            logger.warning(f"Relational table setup failed: {exc}")
 
     for idx, ms_fund in enumerate(subset):
         fund_code = ms_fund.get("fund_code", "")
@@ -1185,11 +1185,11 @@ def process_ms_only_funds(
 
                 if push_sql:
                     try:
-                        from services.mssql_service import push_fund_to_sql
-                        sql_result = push_fund_to_sql(merged)
-                        logger.info(f"    SQL: {sql_result}")
+                        from services.db_push_service import push_fund_to_databases
+                        sql_result = push_fund_to_databases(merged)
+                        logger.info(f"    DB: {sql_result}")
                     except Exception as exc:
-                        logger.warning(f"    SQL push failed: {exc}")
+                        logger.warning(f"    DB push failed: {exc}")
 
                 stats["success"] += 1
                 score = merged.get("metadata", {}).get("data_quality", {}).get("completeness_score", 0)

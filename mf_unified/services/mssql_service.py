@@ -1,5 +1,5 @@
 """
-SQL Server service — push merged fund data into two SQL Server databases.
+SQL Server service — push merged fund data into the primary SQL Server database.
 
 Tables created / populated:
     • tbl_scheme_basic_details
@@ -8,9 +8,7 @@ Tables created / populated:
     • tbl_scheme_security_holding
     • tbl_mf_scheme_analytics
 
-Write order per fund:
-    1) primary target (host 192.168.102.125 / db MUTUAL_FUND by default)
-    2) secondary target (host 192.168.102.120 / db MUTUAL_FUND_NEW by default)
+PostgreSQL is handled by services.postgres_service / services.db_push_service.
 """
 
 import json
@@ -137,7 +135,7 @@ def _resolve_odbc_driver(preferred_driver: str = "") -> str:
 
 
 def _sql_targets() -> List[Dict[str, str]]:
-    """Return ordered SQL targets: primary first, secondary second."""
+    """Return the single active SQL Server target."""
     primary = {
         "name": "primary",
         "host": os.getenv("MSSQL_PRIMARY_HOST", os.getenv("MSSQL_HOST", "192.168.102.125")),
@@ -151,21 +149,7 @@ def _sql_targets() -> List[Dict[str, str]]:
             os.getenv("MSSQL_TRUST_SERVER_CERTIFICATE", "yes"),
         ),
     }
-    secondary = {
-        "name": "secondary",
-        "host": os.getenv("MSSQL_SECONDARY_HOST", "192.168.102.120"),
-        "db": os.getenv("MSSQL_SECONDARY_DB", "MUTUAL_FUND_NEW"),
-        "user": os.getenv("MSSQL_SECONDARY_USER", primary["user"]),
-        "password": os.getenv("MSSQL_SECONDARY_PASS", primary["password"]),
-        "driver": os.getenv("MSSQL_SECONDARY_ODBC_DRIVER", primary["driver"]),
-        "encrypt": os.getenv("MSSQL_SECONDARY_ENCRYPT", primary["encrypt"]),
-        "trust": os.getenv("MSSQL_SECONDARY_TRUST_SERVER_CERTIFICATE", primary["trust"]),
-    }
-
-    targets = [primary]
-    if (secondary["host"], secondary["db"]) != (primary["host"], primary["db"]):
-        targets.append(secondary)
-    return targets
+    return [primary]
 
 
 def _target_key(target: Dict[str, str]) -> str:
@@ -1234,11 +1218,9 @@ def _push_fund_to_target(conn: pyodbc.Connection, fund: dict) -> dict:
 
 def push_fund_to_sql(fund: dict) -> dict:
     """
-    Push one merged fund dict to both SQL targets in order:
-      1) primary
-      2) secondary
+    Push one merged fund dict to the primary SQL Server target.
 
-    Returns aggregate stats across targets.
+    Returns row stats.
     """
     fi = fund.get("fund_identifier", {})
     isin = fi.get("isin") or fund.get("_id", "")

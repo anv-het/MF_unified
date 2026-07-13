@@ -173,6 +173,20 @@ MONGO_MERGED_COLLECTION: str = (
     or "MF_DATA"
 )
 
+# PostgreSQL target for the merged fund relational tables.
+POSTGRES_ENABLED: bool = _bool(os.getenv("POSTGRES_ENABLED"), True)
+POSTGRES_CREATE_TABLES: bool = _bool(os.getenv("POSTGRES_CREATE_TABLES"), True)
+POSTGRES_HOST: str = os.getenv("POSTGRES_HOST") or os.getenv("DB_HOST", "192.168.119.186")
+POSTGRES_PORT: int = _int(os.getenv("POSTGRES_PORT"), 5432)
+POSTGRES_DB: str = os.getenv("POSTGRES_DB") or os.getenv("DB_NAME", "MUTUAL_FUND")
+POSTGRES_USER: str = (
+    os.getenv("POSTGRES_USER")
+    or os.getenv("POSTGRES_USERNAME")
+    or os.getenv("DB_USERNAME")
+    or "postgres"
+)
+POSTGRES_PASSWORD: str = os.getenv("POSTGRES_PASSWORD") or os.getenv("DB_PASSWORD", "")
+
 # MS-only funds directory (pre-scraped Morningstar-only JSONs)
 MS_ONLY_FUNDS_DIR: Path = PROJECT_ROOT / os.getenv("MS_ONLY_FUNDS_DIR", "../morning star/output/funds")
 
@@ -199,6 +213,9 @@ def print_config_summary():
         print(f"  Mongo DB          : {MONGO_DB}")
         print(f"  Mongo Collection  : {MONGO_COLLECTION}")
         print(f"  Mongo Merged Col  : {MONGO_MERGED_COLLECTION}")
+    print(f"  PostgreSQL       : {'ON' if POSTGRES_ENABLED else 'OFF'}")
+    if POSTGRES_ENABLED:
+        print(f"  PostgreSQL DB    : {POSTGRES_DB}@{POSTGRES_HOST}:{POSTGRES_PORT}")
     print(f"  Dhan Base URL     : {DHAN_BASE_URL}")
     print(f"  MS Base URL       : {MS_API_BASE_URL}")
     ms_enabled = ms_get_enabled_apis()
